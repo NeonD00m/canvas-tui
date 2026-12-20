@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::api::client::CanvasClient;
 use crate::limits;
+use crate::models::assignment::AssignmentView;
 use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, Page, TimelineRange};
 use crate::models::content::{ModuleView, SyllabusView};
 use crate::models::dashboard::DashboardView;
@@ -17,7 +18,7 @@ pub async fn load_view(client: CanvasClient, request: LoadRequest) -> LoadReply 
     }
 }
 
-async fn dispatch(client: &CanvasClient, entry: &NavEntry, _self_id: Id) -> ApiResult<LoadPayload> {
+async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiResult<LoadPayload> {
     match &entry.route {
         Route::Dashboard => {
             let view = load_dashboard(client, entry).await?;
@@ -74,6 +75,14 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, _self_id: Id) -> ApiR
                 resolved_home: None,
                 reset_positions: false,
                 view: Box::new(ViewData::Roster(page)),
+            })
+        }
+        Route::Assignment { course, assignment } => {
+            let view = load_assignment(client, *course, *assignment, self_id).await?;
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Assignment(view)),
             })
         }
         _ => Err(ApiError::new(
@@ -138,17 +147,13 @@ async fn load_course_home(
             let document = TextDocument::from_html_blocking(html)
                 .await?
                 .with_title("Syllabus");
-            HomeBody::Syllabus(SyllabusView {
-                document,
-                schedule: Err(ApiError::new(
-                    ApiErrorKind::Missing,
-                    "Assignment schedule wires in Commit 4",
-                )),
-            })
+            let schedule = client.assignments(course_id, &entry.pages[1]).await;
+            HomeBody::Syllabus(SyllabusView { document, schedule })
         }
-        Some(HomeKind::Assignments) => {
-            HomeBody::Unavailable("Assignments list wires in Commit 4.".into())
-        }
+        Some(HomeKind::Assignments) => match client.assignments(course_id, page0).await {
+            Ok(page) => HomeBody::Assignments(page),
+            Err(err) => HomeBody::Unavailable(err.message),
+        },
         None => {
             let label = course.default_view_raw.as_deref().unwrap_or("unknown");
             HomeBody::Unavailable(
@@ -162,6 +167,25 @@ async fn load_course_home(
         resolved_home: target_home,
         reset_positions: default_changed,
         view: Box::new(ViewData::CourseHome { course, body }),
+    })
+}
+
+async fn load_assignment(
+    client: &CanvasClient,
+    course: Id,
+    assignment: Id,
+    self_id: Id,
+) -> ApiResult<AssignmentView> {
+    let detail = client.assignment(course, assignment).await?;
+    let html = detail.description_html.clone().unwrap_or_default();
+    let description = TextDocument::from_html_blocking(html)
+        .await?
+        .with_title(detail.name.clone());
+    let submission = client.self_submission(course, assignment, self_id).await;
+    Ok(AssignmentView {
+        detail,
+        description,
+        submission,
     })
 }
 

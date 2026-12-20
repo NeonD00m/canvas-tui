@@ -203,6 +203,7 @@ fn has_secondary_pane(screen: &Screen) -> bool {
         Screen::Ready { view, .. } => matches!(
             view.as_ref(),
             ViewData::Modules(_)
+                | ViewData::Assignment(_)
                 | ViewData::CourseHome {
                     body: HomeBody::Modules(_) | HomeBody::Syllabus(_),
                     ..
@@ -225,6 +226,18 @@ pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
         ViewData::Roster(page) => (page.rows.len(), 0),
         ViewData::Modules(mv) => module_view_counts(mv),
         ViewData::Page(doc) | ViewData::Announcement(doc) => (doc.lines.len().max(1), 0),
+        ViewData::Assignment(v) => {
+            let mut right = 6usize;
+            if let Ok(sub) = &v.submission
+                && let Some(hist) = &sub.history
+            {
+                right = right.saturating_add(hist.len().saturating_mul(2));
+            }
+            for c in &v.detail.rubric {
+                right = right.saturating_add(3 + c.ratings.len().saturating_mul(2));
+            }
+            (v.description.lines.len().max(1), right.max(1))
+        }
         ViewData::CourseHome { body, .. } => match body {
             HomeBody::Feed(page) => (page.rows.len(), 0),
             HomeBody::Wiki(doc) => (doc.lines.len().max(1), 0),
@@ -420,6 +433,28 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
                         })
                         .unwrap_or(ActivateOutcome::None),
                     HomeBody::Modules(mv) => resolve_module_activate(mv, course.id, pane, selected),
+                    HomeBody::Assignments(page) => page
+                        .rows
+                        .get(selected)
+                        .map(|row| {
+                            ActivateOutcome::Navigate(Route::Assignment {
+                                course: course.id,
+                                assignment: row.id,
+                            })
+                        })
+                        .unwrap_or(ActivateOutcome::None),
+                    HomeBody::Syllabus(syl) if pane == Pane::Secondary => syl
+                        .schedule
+                        .as_ref()
+                        .ok()
+                        .and_then(|p| p.rows.get(selected))
+                        .map(|row| {
+                            ActivateOutcome::Navigate(Route::Assignment {
+                                course: course.id,
+                                assignment: row.id,
+                            })
+                        })
+                        .unwrap_or(ActivateOutcome::None),
                     _ => ActivateOutcome::None,
                 },
                 _ => ActivateOutcome::None,

@@ -240,6 +240,7 @@ fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 content::render_document(frame, area, doc, tab.current.scroll[0])
             }
             ViewData::Roster(page) => content::render_roster(frame, area, page, &tab.current),
+            ViewData::Assignment(v) => assignment::render(frame, area, v, &tab.current),
             _ => {
                 let p = Paragraph::new("View renderer not wired in this commit.")
                     .block(Block::default().borders(Borders::ALL).title(" View "));
