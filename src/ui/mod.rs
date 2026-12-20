@@ -9,20 +9,21 @@ pub mod grades;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
+use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::limits;
-use crate::state::navigation::Route;
+use crate::models::common::ApiErrorKind;
+use crate::state::navigation::{DashboardLane, Route};
 use crate::state::reduce::Action;
-use crate::state::{AppState, Session};
+use crate::state::{AppState, Screen, Session, ViewData};
 use crate::terminal::cap_viewport;
 
-/// Translate a Crossterm key event into a Commit 1 reducer action.
+/// Translate a Crossterm key event into a reducer action.
 /// Ignores key release events to avoid duplicate actions on Windows.
-pub fn key_to_action(key: KeyEvent) -> Option<Action> {
+pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
     if key.kind == KeyEventKind::Release {
         return None;
     }
@@ -48,12 +49,33 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
         };
     }
 
+    let on_dashboard = matches!(
+        app.active_tab().map(|t| &t.current.route),
+        Some(Route::Dashboard)
+    );
+
     match key.code {
         KeyCode::Tab if shift => Some(Action::PrevTab),
         KeyCode::BackTab => Some(Action::PrevTab),
         KeyCode::Tab => Some(Action::NextTab),
         KeyCode::Up => Some(Action::MoveSelection(-1)),
         KeyCode::Down => Some(Action::MoveSelection(1)),
+        KeyCode::PageUp => Some(Action::PageSelection(-1)),
+        KeyCode::PageDown => Some(Action::PageSelection(1)),
+        KeyCode::Enter => Some(Action::Activate),
+        KeyCode::Char('{') => Some(Action::ShiftPastWindow(1)),
+        KeyCode::Char('}') => Some(Action::ShiftPastWindow(-1)),
+        KeyCode::Char('[') if shift => Some(Action::ShiftPastWindow(1)),
+        KeyCode::Char(']') if shift => Some(Action::ShiftPastWindow(-1)),
+        KeyCode::Char('[') => Some(Action::PrevPage),
+        KeyCode::Char(']') => Some(Action::NextPage),
+        KeyCode::Char('u') if on_dashboard => {
+            Some(Action::SetDashboardLane(DashboardLane::Upcoming))
+        }
+        KeyCode::Char('e') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Recent)),
+        KeyCode::Char('x') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Past)),
+        KeyCode::Char('o') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Todo)),
+        KeyCode::Char('s') => Some(Action::SmallerPageRetry),
         KeyCode::Char('q') => Some(Action::Quit),
         KeyCode::Char('c') => Some(Action::Navigate(Route::Courses)),
         KeyCode::Char('t') => Some(Action::Navigate(Route::Dashboard)),
@@ -80,10 +102,10 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) {
     render_tabs(frame, chunks[0], app);
     render_body(frame, chunks[1], app);
     render_status(frame, chunks[2], app);
-    render_footer(frame, chunks[3]);
+    render_footer(frame, chunks[3], app);
 }
 
-fn render_tabs(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
+fn render_tabs(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let titles: Vec<Line<'_>> = app
         .tabs
         .iter()
@@ -113,7 +135,7 @@ fn render_tabs(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppStat
     frame.render_widget(tabs, area);
 }
 
-fn render_body(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
+fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let Some(tab) = app.active_tab() else {
         let empty = Paragraph::new("No active tab.")
             .block(Block::default().borders(Borders::ALL).title(" View "));
@@ -121,60 +143,95 @@ fn render_body(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppStat
         return;
     };
 
-    let scroll = tab.current.active_scroll();
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Route: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(tab.current.route.label()),
-        ]),
-        Line::from(vec![
-            Span::styled("Tab ID: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(tab.id.0.to_string()),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "Date anchor: ",
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(tab.current.dashboard_day.to_string()),
-        ]),
-        Line::from(vec![
-            Span::styled("Lane: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(tab.current.dashboard_lane.label()),
-        ]),
-        Line::from(vec![
-            Span::styled("History: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "back {}/{} | forward {}/{}",
-                tab.back.len(),
-                limits::MAX_HISTORY_PER_DIR,
-                tab.forward.len(),
-                limits::MAX_HISTORY_PER_DIR
-            )),
-        ]),
-        Line::from(vec![
-            Span::styled("Scroll: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("selected {} | top {}", scroll.selected, scroll.top)),
-        ]),
-        Line::from(""),
-        Line::from("Local start screen ready."),
-        Line::from("Canvas auth, courses, and dashboard loaders wire in Commit 2."),
-    ];
+    match &app.session {
+        Session::Connecting => {
+            let p = Paragraph::new("Connecting to Canvas and verifying identity…").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", tab.current.route.label())),
+            );
+            frame.render_widget(p, area);
+            return;
+        }
+        Session::Failed(err) => {
+            let p = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    format!("Authentication / startup error ({:?})", err.kind),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(err.message.as_ref().to_owned()),
+            ])
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Session Error "),
+            );
+            frame.render_widget(p, area);
+            return;
+        }
+        Session::Ready(_) => {}
+    }
 
-    let body = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {} ", tab.current.route.label())),
-    );
-    frame.render_widget(body, area);
+    match &app.screen {
+        Screen::Empty => {
+            let p = Paragraph::new("Press r to load this view.").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", tab.current.route.label())),
+            );
+            frame.render_widget(p, area);
+        }
+        Screen::Loading(_) => {
+            let p = Paragraph::new(format!("Loading {}…", tab.current.route.label())).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", tab.current.route.label())),
+            );
+            frame.render_widget(p, area);
+        }
+        Screen::Failed { error, .. } => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!("Error ({:?})", error.kind),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(error.message.as_ref().to_owned()),
+                Line::from(""),
+                Line::from("Press r to retry."),
+            ];
+            if error.kind == ApiErrorKind::Limit {
+                lines.push(Line::from(
+                    "Press s to restart this pager with a smaller page size.",
+                ));
+            }
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", tab.current.route.label())),
+            );
+            frame.render_widget(p, area);
+        }
+        Screen::Ready { view, .. } => match view.as_ref() {
+            ViewData::Dashboard(v) => dashboard::render(frame, area, v, &tab.current),
+            ViewData::Courses(page) => courses::render(frame, area, page, &tab.current),
+            _ => {
+                let p = Paragraph::new("View renderer not wired in this commit.")
+                    .block(Block::default().borders(Borders::ALL).title(" View "));
+                frame.render_widget(p, area);
+            }
+        },
+    }
 }
 
-fn render_status(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
+fn render_status(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let text = if let Some(msg) = &app.status {
         msg.as_ref().to_owned()
     } else {
         match &app.session {
-            Session::Connecting => "Offline start screen (no Canvas request yet)".to_owned(),
+            Session::Connecting => "Authenticating…".to_owned(),
             Session::Ready(id) => format!("Signed in as {}", id.name),
             Session::Failed(err) => format!("Session error: {}", err.message),
         }
@@ -183,8 +240,16 @@ fn render_status(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &AppSt
     frame.render_widget(status, area);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
-    let shortcuts = "Ctrl+T New | Ctrl+W Close | Tab/Shift+Tab Cycle | 1-9 Tab | Alt+Left/Right History | c Courses | t Dashboard | Up/Down Scroll | q Quit";
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let on_dashboard = matches!(
+        app.active_tab().map(|t| &t.current.route),
+        Some(Route::Dashboard)
+    );
+    let shortcuts = if on_dashboard {
+        "u/e/x/o Lanes | Shift+[/] Past | [/] Page | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+    } else {
+        "[/] Page | Enter Open | t Dash | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+    };
     let footer = Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);
 }

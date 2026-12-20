@@ -10,10 +10,16 @@ mod ui;
 use chrono::Local;
 use crossterm::event::Event;
 use tokio::runtime::Builder;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::state::AppState;
-use crate::state::reduce::reduce;
+use crate::api::client::CanvasClient;
+use crate::config::load_config;
+use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Identity};
+use crate::state::load::load_view;
+use crate::state::reduce::{Action, install_load_reply, reduce};
+use crate::state::{AppEffect, AppState, LoadReply, LoadRequest, Session};
 use crate::terminal::{TerminalGuard, drain_events};
 
 fn main() -> anyhow::Result<()> {
@@ -27,8 +33,37 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
+    let cfg = load_config()?;
+    let base_url = config::validate_base_url(&cfg.base_url)?;
+    let client = match cfg.auth {
+        Some(auth) => Some(CanvasClient::new(base_url, auth)?),
+        None => None,
+    };
+
     let today = Local::now().date_naive();
     let mut app = AppState::new(today);
+    let mut identity_rx: Option<oneshot::Receiver<ApiResult<Identity>>> = None;
+    let mut identity_job: Option<JoinHandle<()>> = None;
+
+    match &client {
+        Some(c) => {
+            let (tx, rx) = oneshot::channel();
+            let c = c.clone();
+            identity_job = Some(tokio::spawn(async move {
+                let _ = tx.send(c.identity().await);
+            }));
+            identity_rx = Some(rx);
+        }
+        None => {
+            app.session = Session::Failed(ApiError::new(
+                ApiErrorKind::Authentication,
+                "No Canvas credentials configured (set CANVAS_TOKEN or config.toml token)",
+            ));
+        }
+    }
+
+    let mut view_job: Option<(JoinHandle<()>, oneshot::Receiver<LoadReply>)> = None;
+
     let mut term = TerminalGuard::enter()?;
     let mut last_size = term.capped_size()?;
     let mut events = Vec::with_capacity(limits::MAX_EVENTS_PER_TICK);
@@ -44,13 +79,73 @@ async fn run() -> anyhow::Result<()> {
         }
 
         ticker.tick().await;
+
+        if let Some(rx) = identity_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(Ok(id)) => {
+                    identity_rx = None;
+                    if let Some(handle) = identity_job.take() {
+                        let _ = handle.await;
+                    }
+                    app.session = Session::Ready(id);
+                    let effect = reduce(&mut app, Action::Reload, today);
+                    if let AppEffect::Load(req) = effect
+                        && let Some(c) = &client
+                    {
+                        start_view_job(&mut view_job, c, req).await;
+                    }
+                    dirty = true;
+                }
+                Ok(Err(err)) => {
+                    identity_rx = None;
+                    if let Some(handle) = identity_job.take() {
+                        let _ = handle.await;
+                    }
+                    app.session = Session::Failed(err);
+                    dirty = true;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    identity_rx = None;
+                    identity_job = None;
+                    app.session = Session::Failed(ApiError::new(
+                        ApiErrorKind::Transport,
+                        "Identity task terminated unexpectedly",
+                    ));
+                    dirty = true;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some((_, rx)) = view_job.as_mut() {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    if let Some((handle, _)) = view_job.take() {
+                        let _ = handle.await;
+                    }
+                    if install_load_reply(&mut app, reply) {
+                        dirty = true;
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    view_job = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
         drain_events(&mut events, limits::MAX_EVENTS_PER_TICK)?;
 
         for event in events.drain(..) {
             match event {
                 Event::Key(key) => {
-                    if let Some(action) = ui::key_to_action(key) {
-                        let _effect = reduce(&mut app, action, today);
+                    if let Some(action) = ui::key_to_action(key, &app) {
+                        let effect = reduce(&mut app, action, today);
+                        if let AppEffect::Load(req) = effect
+                            && let Some(c) = &client
+                        {
+                            start_view_job(&mut view_job, c, req).await;
+                        }
                         dirty = true;
                         if app.quit {
                             break;
@@ -69,8 +164,35 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(handle) = identity_job.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some((handle, _)) = view_job.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+
     term.restore();
     Ok(())
+}
+
+async fn start_view_job(
+    slot: &mut Option<(JoinHandle<()>, oneshot::Receiver<LoadReply>)>,
+    client: &CanvasClient,
+    request: LoadRequest,
+) {
+    if let Some((handle, _)) = slot.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let (tx, rx) = oneshot::channel();
+    let client = client.clone();
+    let handle = tokio::spawn(async move {
+        let reply = load_view(client, request).await;
+        let _ = tx.send(reply);
+    });
+    *slot = Some((handle, rx));
 }
 
 #[cfg(test)]
@@ -80,10 +202,10 @@ mod tests {
     use ratatui::layout::Rect;
 
     use crate::limits;
-    use crate::models::common::{ApiError, ApiErrorKind, Id, PageCursor};
-    use crate::state::AppState;
+    use crate::models::common::{ApiError, ApiErrorKind, Id, Identity, Page, PageCursor};
     use crate::state::navigation::{NavEntry, PageAt, Route, Scroll, TabId, TabState};
-    use crate::state::reduce::{Action, reduce};
+    use crate::state::reduce::{Action, install_load_reply, reduce};
+    use crate::state::{AppEffect, AppState, LoadPayload, LoadReply, Screen, Session, ViewData};
     use crate::terminal::cap_viewport;
     use crate::ui::key_to_action;
 
@@ -118,20 +240,17 @@ mod tests {
         let id2 = app.tabs[1].id;
         let id3 = app.tabs[2].id;
 
-        // Select middle tab and close it -> selects right neighbor (tab 3).
         reduce(&mut app, Action::SelectTab(2), day);
         assert_eq!(app.active, id2);
         reduce(&mut app, Action::CloseTab, day);
         assert_eq!(app.active, id3);
         assert_eq!(app.tabs.len(), 2);
 
-        // Close last tab position -> selects previous neighbor (tab 1).
         reduce(&mut app, Action::CloseTab, day);
         assert_eq!(app.active, id1);
         assert_eq!(app.tabs.len(), 1);
         assert!(!app.quit);
 
-        // Closing the final surviving tab quits.
         reduce(&mut app, Action::CloseTab, day);
         assert!(app.quit);
     }
@@ -144,19 +263,15 @@ mod tests {
         reduce(&mut app, Action::NewTab, day);
         let ids: Vec<TabId> = app.tabs.iter().map(|t| t.id).collect();
 
-        // Active is tab 3 -> NextTab wraps to tab 1.
         reduce(&mut app, Action::NextTab, day);
         assert_eq!(app.active, ids[0]);
 
-        // PrevTab wraps to tab 3.
         reduce(&mut app, Action::PrevTab, day);
         assert_eq!(app.active, ids[2]);
 
-        // Direct selection 1..=9.
         reduce(&mut app, Action::SelectTab(2), day);
         assert_eq!(app.active, ids[1]);
 
-        // Out-of-range sets status and keeps current active tab.
         reduce(&mut app, Action::SelectTab(9), day);
         assert_eq!(app.active, ids[1]);
         assert!(app.status.is_some());
@@ -174,7 +289,6 @@ mod tests {
             tab.push_entry(NavEntry::new(Route::CourseHome { course: Id(i) }, day));
         }
         assert_eq!(tab.back.len(), limits::MAX_HISTORY_PER_DIR);
-        // Oldest retained back entry should be course 3 (0, 1, 2 evicted).
         assert_eq!(
             tab.back.front().unwrap().route,
             Route::CourseHome { course: Id(3) }
@@ -185,7 +299,6 @@ mod tests {
         assert_eq!(tab.current.route, Route::CourseHome { course: Id(14) });
         assert_eq!(tab.forward.len(), 1);
 
-        // Pushing a new entry clears forward stack.
         tab.push_entry(NavEntry::courses(day));
         assert!(tab.forward.is_empty());
         assert_eq!(tab.back.len(), limits::MAX_HISTORY_PER_DIR);
@@ -248,6 +361,33 @@ mod tests {
     }
 
     #[test]
+    fn stale_load_reply_is_rejected_after_tab_switch() {
+        let day = sample_day();
+        let mut app = AppState::new(day);
+        app.session = Session::Ready(Identity {
+            id: Id(1),
+            name: "Tester".into(),
+        });
+        let AppEffect::Load(first_req) = reduce(&mut app, Action::Reload, day) else {
+            panic!("expected load request");
+        };
+        let AppEffect::Load(second_req) = reduce(&mut app, Action::NewTab, day) else {
+            panic!("expected second load request");
+        };
+
+        let stale = LoadReply {
+            ticket: first_req.ticket,
+            result: Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Courses(Page::empty())),
+            }),
+        };
+        assert!(!install_load_reply(&mut app, stale));
+        assert!(matches!(app.screen, Screen::Loading(t) if t == second_req.ticket));
+    }
+
+    #[test]
     fn viewport_is_capped_at_160_by_48() {
         let huge = Rect::new(0, 0, 240, 80);
         let capped = cap_viewport(huge);
@@ -280,12 +420,13 @@ mod tests {
 
     #[test]
     fn key_bindings_ignore_release_events() {
+        let app = AppState::new(sample_day());
         let release = KeyEvent {
             code: KeyCode::Char('t'),
             modifiers: KeyModifiers::CONTROL,
             kind: KeyEventKind::Release,
             state: crossterm::event::KeyEventState::NONE,
         };
-        assert_eq!(key_to_action(release), None);
+        assert_eq!(key_to_action(release, &app), None);
     }
 }
