@@ -2,10 +2,12 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::api::client::CanvasClient;
 use crate::limits;
-use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Page, TimelineRange};
+use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, Page, TimelineRange};
+use crate::models::content::{ModuleView, SyllabusView};
 use crate::models::dashboard::DashboardView;
-use crate::state::navigation::{DashboardLane, NavEntry, Route};
-use crate::state::{LoadPayload, LoadReply, LoadRequest, ViewData};
+use crate::models::document::TextDocument;
+use crate::state::navigation::{DashboardLane, HomeKind, NavEntry, PageAt, Route};
+use crate::state::{HomeBody, LoadPayload, LoadReply, LoadRequest, ViewData};
 
 pub async fn load_view(client: CanvasClient, request: LoadRequest) -> LoadReply {
     let result = dispatch(&client, &request.entry, request.self_id).await;
@@ -15,11 +17,7 @@ pub async fn load_view(client: CanvasClient, request: LoadRequest) -> LoadReply 
     }
 }
 
-async fn dispatch(
-    client: &CanvasClient,
-    entry: &NavEntry,
-    _self_id: crate::models::common::Id,
-) -> ApiResult<LoadPayload> {
+async fn dispatch(client: &CanvasClient, entry: &NavEntry, _self_id: Id) -> ApiResult<LoadPayload> {
     match &entry.route {
         Route::Dashboard => {
             let view = load_dashboard(client, entry).await?;
@@ -37,11 +35,156 @@ async fn dispatch(
                 view: Box::new(ViewData::Courses(page)),
             })
         }
+        Route::CourseHome { course } => load_course_home(client, *course, entry).await,
+        Route::Modules { course } => {
+            let view = load_modules(client, *course, entry).await?;
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Modules(view)),
+            })
+        }
+        Route::Page { course, page } => {
+            let wiki = client.wiki_page(*course, page).await?;
+            let html = wiki.body_html.unwrap_or_default();
+            let doc = TextDocument::from_html_blocking(html)
+                .await?
+                .with_title(wiki.title);
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Page(doc)),
+            })
+        }
+        Route::Announcement { course, topic } => {
+            let ann = client.announcement(*course, *topic).await?;
+            let html = ann.message_html.unwrap_or_default();
+            let doc = TextDocument::from_html_blocking(html)
+                .await?
+                .with_title(ann.title);
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Announcement(doc)),
+            })
+        }
+        Route::Roster { course } => {
+            let page = client.roster(*course, &entry.pages[0]).await?;
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Roster(page)),
+            })
+        }
         _ => Err(ApiError::new(
             ApiErrorKind::InvalidResponse,
             format!("{} view wires in a later commit", entry.route.label()),
         )),
     }
+}
+
+async fn load_course_home(
+    client: &CanvasClient,
+    course_id: Id,
+    entry: &NavEntry,
+) -> ApiResult<LoadPayload> {
+    let include = if entry.home_override == Some(HomeKind::Syllabus) {
+        crate::models::common::CourseInclude::Syllabus
+    } else {
+        crate::models::common::CourseInclude::Basic
+    };
+    let mut course = client.course(course_id, include).await?;
+    let target_home = entry.home_override.or(course.default_view);
+    let default_changed = entry.home_override.is_none()
+        && entry
+            .resolved_home
+            .is_some_and(|prev| Some(prev) != target_home);
+    let first_page = PageAt::first();
+    let page0 = if default_changed {
+        &first_page
+    } else {
+        &entry.pages[0]
+    };
+
+    let body = match target_home {
+        Some(HomeKind::Feed) => match client.feed(course_id, page0).await {
+            Ok(page) => HomeBody::Feed(page),
+            Err(err) => HomeBody::Unavailable(err.message),
+        },
+        Some(HomeKind::Wiki) => match client.front_page(course_id).await {
+            Ok(wiki) => {
+                let html = wiki.body_html.unwrap_or_default();
+                let doc = TextDocument::from_html_blocking(html)
+                    .await?
+                    .with_title(wiki.title);
+                HomeBody::Wiki(doc)
+            }
+            Err(err) if err.kind == ApiErrorKind::Missing => {
+                HomeBody::Unavailable("No front page is configured for this course.".into())
+            }
+            Err(err) => HomeBody::Unavailable(err.message),
+        },
+        Some(HomeKind::Modules) => match load_modules(client, course_id, entry).await {
+            Ok(mv) => HomeBody::Modules(mv),
+            Err(err) => HomeBody::Unavailable(err.message),
+        },
+        Some(HomeKind::Syllabus) => {
+            if course.syllabus_body.is_none() {
+                course = client
+                    .course(course_id, crate::models::common::CourseInclude::Syllabus)
+                    .await?;
+            }
+            let html = course.syllabus_body.clone().unwrap_or_default();
+            let document = TextDocument::from_html_blocking(html)
+                .await?
+                .with_title("Syllabus");
+            HomeBody::Syllabus(SyllabusView {
+                document,
+                schedule: Err(ApiError::new(
+                    ApiErrorKind::Missing,
+                    "Assignment schedule wires in Commit 4",
+                )),
+            })
+        }
+        Some(HomeKind::Assignments) => {
+            HomeBody::Unavailable("Assignments list wires in Commit 4.".into())
+        }
+        None => {
+            let label = course.default_view_raw.as_deref().unwrap_or("unknown");
+            HomeBody::Unavailable(
+                format!("Unsupported course landing mode: {label}. Use course shortcuts above.")
+                    .into(),
+            )
+        }
+    };
+
+    Ok(LoadPayload {
+        resolved_home: target_home,
+        reset_positions: default_changed,
+        view: Box::new(ViewData::CourseHome { course, body }),
+    })
+}
+
+async fn load_modules(
+    client: &CanvasClient,
+    course_id: Id,
+    entry: &NavEntry,
+) -> ApiResult<ModuleView> {
+    let modules = client.modules(course_id, &entry.pages[0]).await?;
+    let items = if let Some(mod_id) = entry.expanded_module {
+        Some(
+            client
+                .module_items(course_id, mod_id, &entry.pages[1])
+                .await,
+        )
+    } else {
+        None
+    };
+    Ok(ModuleView {
+        modules,
+        expanded_module: entry.expanded_module,
+        items,
+    })
 }
 
 async fn load_dashboard(client: &CanvasClient, entry: &NavEntry) -> ApiResult<DashboardView> {

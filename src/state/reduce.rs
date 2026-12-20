@@ -2,9 +2,15 @@ use chrono::NaiveDate;
 
 use crate::limits;
 use crate::models::common::{ApiErrorKind, PageCursor};
+use crate::models::content::{ModuleItemKind, ModuleView};
+use crate::models::course::FeedTarget;
 use crate::models::dashboard::TimelineTarget;
-use crate::state::navigation::{DashboardLane, NavEntry, PageAt, Pane, Route, TabId, TabState};
-use crate::state::{AppEffect, AppState, LoadReply, LoadRequest, Screen, Session, ViewData};
+use crate::state::navigation::{
+    DashboardLane, HomeKind, NavEntry, PageAt, PageRef, Pane, Route, TabId, TabState,
+};
+use crate::state::{
+    AppEffect, AppState, HomeBody, LoadReply, LoadRequest, Screen, Session, ViewData,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -16,8 +22,10 @@ pub enum Action {
     Back,
     Forward,
     Navigate(Route),
+    NavigateCourseHomeOverride(HomeKind),
     SetDashboardLane(DashboardLane),
     ShiftPastWindow(i32),
+    SwapPane,
     PrevPage,
     NextPage,
     SmallerPageRetry,
@@ -72,6 +80,19 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
             app.clear_status();
             request_current_load(app)
         }
+        Action::NavigateCourseHomeOverride(kind) => {
+            let Some(course) = app.active_tab().and_then(|t| t.current.route.course_id()) else {
+                return AppEffect::None;
+            };
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let mut entry = NavEntry::new(Route::CourseHome { course }, today);
+            entry.home_override = Some(kind);
+            app.tabs[idx].push_entry(entry);
+            app.clear_status();
+            request_current_load(app)
+        }
         Action::SetDashboardLane(lane) => {
             let Some(idx) = app.active_tab_index() else {
                 return AppEffect::None;
@@ -112,6 +133,16 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
             entry.reset_positions();
             app.clear_status();
             request_current_load(app)
+        }
+        Action::SwapPane => {
+            if !has_secondary_pane(&app.screen) {
+                return AppEffect::None;
+            }
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            app.tabs[idx].current.pane = app.tabs[idx].current.pane.swap();
+            AppEffect::None
         }
         Action::PrevPage => step_page(app, false),
         Action::NextPage => step_page(app, true),
@@ -167,6 +198,20 @@ pub fn install_load_reply(app: &mut AppState, reply: LoadReply) -> bool {
     true
 }
 
+fn has_secondary_pane(screen: &Screen) -> bool {
+    match screen {
+        Screen::Ready { view, .. } => matches!(
+            view.as_ref(),
+            ViewData::Modules(_)
+                | ViewData::CourseHome {
+                    body: HomeBody::Modules(_) | HomeBody::Syllabus(_),
+                    ..
+                }
+        ),
+        _ => false,
+    }
+}
+
 fn clamp_scroll_for_view(tab: &mut TabState, view: &ViewData) {
     let (primary_len, secondary_len) = view_row_counts(view);
     tab.current.scroll[0].clamp(primary_len, 24);
@@ -177,16 +222,65 @@ pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
     match view {
         ViewData::Dashboard(v) => (v.page.rows.len(), 0),
         ViewData::Courses(page) => (page.rows.len(), 0),
+        ViewData::Roster(page) => (page.rows.len(), 0),
+        ViewData::Modules(mv) => module_view_counts(mv),
+        ViewData::Page(doc) | ViewData::Announcement(doc) => (doc.lines.len().max(1), 0),
+        ViewData::CourseHome { body, .. } => match body {
+            HomeBody::Feed(page) => (page.rows.len(), 0),
+            HomeBody::Wiki(doc) => (doc.lines.len().max(1), 0),
+            HomeBody::Modules(mv) => module_view_counts(mv),
+            HomeBody::Syllabus(syl) => {
+                let s_len = syl.schedule.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                (syl.document.lines.len().max(1), s_len)
+            }
+            HomeBody::Assignments(page) => (page.rows.len(), 0),
+            HomeBody::Unavailable(_) => (0, 0),
+        },
         _ => (0, 0),
     }
 }
 
+fn module_view_counts(mv: &ModuleView) -> (usize, usize) {
+    let items_len = mv
+        .items
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .map(|p| p.rows.len())
+        .unwrap_or(0);
+    (mv.modules.rows.len(), items_len)
+}
+
 fn view_page_cursors(view: &ViewData, pane: Pane) -> (Option<PageCursor>, Option<PageCursor>) {
-    let _ = pane;
     match view {
         ViewData::Dashboard(v) => (v.page.prev.clone(), v.page.next.clone()),
         ViewData::Courses(page) => (page.prev.clone(), page.next.clone()),
+        ViewData::Roster(page) => (page.prev.clone(), page.next.clone()),
+        ViewData::Modules(mv) => module_page_cursors(mv, pane),
+        ViewData::CourseHome { body, .. } => match body {
+            HomeBody::Feed(page) => (page.prev.clone(), page.next.clone()),
+            HomeBody::Modules(mv) => module_page_cursors(mv, pane),
+            HomeBody::Syllabus(syl) if pane == Pane::Secondary => syl
+                .schedule
+                .as_ref()
+                .ok()
+                .map(|p| (p.prev.clone(), p.next.clone()))
+                .unwrap_or((None, None)),
+            HomeBody::Assignments(page) => (page.prev.clone(), page.next.clone()),
+            _ => (None, None),
+        },
         _ => (None, None),
+    }
+}
+
+fn module_page_cursors(mv: &ModuleView, pane: Pane) -> (Option<PageCursor>, Option<PageCursor>) {
+    if pane == Pane::Primary {
+        (mv.modules.prev.clone(), mv.modules.next.clone())
+    } else {
+        mv.items
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|p| (p.prev.clone(), p.next.clone()))
+            .unwrap_or((None, None))
     }
 }
 
@@ -260,45 +354,150 @@ fn retry_smaller_page(app: &mut AppState) -> AppEffect {
     request_current_load(app)
 }
 
+enum ActivateOutcome {
+    None,
+    Navigate(Route),
+    ToggleModule(crate::models::common::Id),
+    OpenUrl(Box<str>),
+}
+
 fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
-    let route = match &app.screen {
+    let outcome = match &app.screen {
         Screen::Ready { view, .. } => {
             let Some(tab) = app.active_tab() else {
                 return AppEffect::None;
             };
+            let course = tab.current.route.course_id();
+            let pane = tab.current.pane;
             let selected = tab.current.active_scroll().selected;
             match view.as_ref() {
                 ViewData::Courses(page) => page
                     .rows
                     .get(selected)
-                    .map(|row| Route::CourseHome { course: row.id }),
-                ViewData::Dashboard(v) => {
-                    v.page.rows.get(selected).and_then(|row| match &row.target {
+                    .map(|row| ActivateOutcome::Navigate(Route::CourseHome { course: row.id }))
+                    .unwrap_or(ActivateOutcome::None),
+                ViewData::Dashboard(v) => v
+                    .page
+                    .rows
+                    .get(selected)
+                    .map(|row| match &row.target {
                         TimelineTarget::Assignment { course, assignment } => {
-                            Some(Route::Assignment {
+                            ActivateOutcome::Navigate(Route::Assignment {
                                 course: *course,
                                 assignment: *assignment,
                             })
                         }
                         TimelineTarget::Announcement { course, topic } => {
-                            Some(Route::Announcement {
+                            ActivateOutcome::Navigate(Route::Announcement {
                                 course: *course,
                                 topic: *topic,
                             })
                         }
-                        TimelineTarget::None => None,
+                        TimelineTarget::None => ActivateOutcome::None,
                     })
-                }
-                _ => None,
+                    .unwrap_or(ActivateOutcome::None),
+                ViewData::Modules(mv) => course
+                    .map(|c| resolve_module_activate(mv, c, pane, selected))
+                    .unwrap_or(ActivateOutcome::None),
+                ViewData::CourseHome { course, body } => match body {
+                    HomeBody::Feed(page) => page
+                        .rows
+                        .get(selected)
+                        .map(|row| match &row.target {
+                            FeedTarget::Assignment { course, assignment } => {
+                                ActivateOutcome::Navigate(Route::Assignment {
+                                    course: *course,
+                                    assignment: *assignment,
+                                })
+                            }
+                            FeedTarget::Announcement { course, topic } => {
+                                ActivateOutcome::Navigate(Route::Announcement {
+                                    course: *course,
+                                    topic: *topic,
+                                })
+                            }
+                            FeedTarget::None => ActivateOutcome::None,
+                        })
+                        .unwrap_or(ActivateOutcome::None),
+                    HomeBody::Modules(mv) => resolve_module_activate(mv, course.id, pane, selected),
+                    _ => ActivateOutcome::None,
+                },
+                _ => ActivateOutcome::None,
             }
         }
-        _ => None,
+        _ => ActivateOutcome::None,
     };
 
-    let Some(target) = route else {
-        return AppEffect::None;
+    match outcome {
+        ActivateOutcome::None => AppEffect::None,
+        ActivateOutcome::Navigate(route) => reduce(app, Action::Navigate(route), today),
+        ActivateOutcome::ToggleModule(mod_id) => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let entry = &mut app.tabs[idx].current;
+            if entry.expanded_module == Some(mod_id) {
+                entry.expanded_module = None;
+                entry.pane = Pane::Primary;
+            } else {
+                entry.expanded_module = Some(mod_id);
+                entry.pane = Pane::Secondary;
+            }
+            entry.pages[1] = PageAt::first();
+            entry.scroll[1] = Default::default();
+            app.clear_status();
+            request_current_load(app)
+        }
+        ActivateOutcome::OpenUrl(url) => AppEffect::OpenUrl(url),
+    }
+}
+
+fn resolve_module_activate(
+    mv: &ModuleView,
+    course: crate::models::common::Id,
+    pane: Pane,
+    selected: usize,
+) -> ActivateOutcome {
+    if pane == Pane::Primary {
+        return mv
+            .modules
+            .rows
+            .get(selected)
+            .map(|m| ActivateOutcome::ToggleModule(m.id))
+            .unwrap_or(ActivateOutcome::None);
+    }
+    let Some(Ok(page)) = mv.items.as_ref() else {
+        return ActivateOutcome::None;
     };
-    reduce(app, Action::Navigate(target), today)
+    let Some(item) = page.rows.get(selected) else {
+        return ActivateOutcome::None;
+    };
+    match item.kind {
+        ModuleItemKind::SubHeader => ActivateOutcome::None,
+        ModuleItemKind::Assignment => item
+            .content_id
+            .map(|assignment| ActivateOutcome::Navigate(Route::Assignment { course, assignment }))
+            .unwrap_or(ActivateOutcome::None),
+        ModuleItemKind::Page => item
+            .page_url
+            .clone()
+            .map(|slug| {
+                ActivateOutcome::Navigate(Route::Page {
+                    course,
+                    page: PageRef::Slug(slug),
+                })
+            })
+            .unwrap_or(ActivateOutcome::None),
+        ModuleItemKind::Discussion => item
+            .content_id
+            .map(|topic| ActivateOutcome::Navigate(Route::Announcement { course, topic }))
+            .unwrap_or(ActivateOutcome::None),
+        _ => item
+            .html_url
+            .clone()
+            .map(ActivateOutcome::OpenUrl)
+            .unwrap_or(ActivateOutcome::None),
+    }
 }
 
 fn move_selection(app: &mut AppState, delta: isize) {

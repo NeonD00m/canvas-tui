@@ -17,7 +17,7 @@ pub enum ModuleState {
 pub struct ModuleRow {
     pub id: Id,
     pub name: Box<str>,
-    pub state: ModuleState,
+    pub state: Option<ModuleState>,
     pub items_count: Option<u32>,
 }
 

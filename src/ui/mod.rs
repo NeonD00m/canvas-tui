@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::limits;
 use crate::models::common::ApiErrorKind;
-use crate::state::navigation::{DashboardLane, Route};
+use crate::state::navigation::{DashboardLane, HomeKind, Route};
 use crate::state::reduce::Action;
 use crate::state::{AppState, Screen, Session, ViewData};
 use crate::terminal::cap_viewport;
@@ -49,6 +49,7 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         };
     }
 
+    let course_id = app.active_tab().and_then(|t| t.current.route.course_id());
     let on_dashboard = matches!(
         app.active_tab().map(|t| &t.current.route),
         Some(Route::Dashboard)
@@ -63,12 +64,26 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         KeyCode::PageUp => Some(Action::PageSelection(-1)),
         KeyCode::PageDown => Some(Action::PageSelection(1)),
         KeyCode::Enter => Some(Action::Activate),
+        KeyCode::Char('P') => Some(Action::SwapPane),
+        KeyCode::Char('p') if shift => Some(Action::SwapPane),
         KeyCode::Char('{') => Some(Action::ShiftPastWindow(1)),
         KeyCode::Char('}') => Some(Action::ShiftPastWindow(-1)),
         KeyCode::Char('[') if shift => Some(Action::ShiftPastWindow(1)),
         KeyCode::Char(']') if shift => Some(Action::ShiftPastWindow(-1)),
         KeyCode::Char('[') => Some(Action::PrevPage),
         KeyCode::Char(']') => Some(Action::NextPage),
+        KeyCode::Char('h') if course_id.is_some() => {
+            course_id.map(|course| Action::Navigate(Route::CourseHome { course }))
+        }
+        KeyCode::Char('m') if course_id.is_some() => {
+            course_id.map(|course| Action::Navigate(Route::Modules { course }))
+        }
+        KeyCode::Char('a') if course_id.is_some() => {
+            Some(Action::NavigateCourseHomeOverride(HomeKind::Assignments))
+        }
+        KeyCode::Char('p') if course_id.is_some() => {
+            course_id.map(|course| Action::Navigate(Route::Roster { course }))
+        }
         KeyCode::Char('u') if on_dashboard => {
             Some(Action::SetDashboardLane(DashboardLane::Upcoming))
         }
@@ -217,6 +232,14 @@ fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         Screen::Ready { view, .. } => match view.as_ref() {
             ViewData::Dashboard(v) => dashboard::render(frame, area, v, &tab.current),
             ViewData::Courses(page) => courses::render(frame, area, page, &tab.current),
+            ViewData::CourseHome { course, body } => {
+                content::render_course_home(frame, area, course, body, &tab.current)
+            }
+            ViewData::Modules(mv) => content::render_modules(frame, area, mv, &tab.current),
+            ViewData::Page(doc) | ViewData::Announcement(doc) => {
+                content::render_document(frame, area, doc, tab.current.scroll[0])
+            }
+            ViewData::Roster(page) => content::render_roster(frame, area, page, &tab.current),
             _ => {
                 let p = Paragraph::new("View renderer not wired in this commit.")
                     .block(Block::default().borders(Borders::ALL).title(" View "));
@@ -241,12 +264,13 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let on_dashboard = matches!(
-        app.active_tab().map(|t| &t.current.route),
-        Some(Route::Dashboard)
-    );
+    let tab = app.active_tab();
+    let on_dashboard = matches!(tab.map(|t| &t.current.route), Some(Route::Dashboard));
+    let on_course = tab.and_then(|t| t.current.route.course_id()).is_some();
     let shortcuts = if on_dashboard {
         "u/e/x/o Lanes | Shift+[/] Past | [/] Page | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+    } else if on_course {
+        "h Home | m Mod | a Asgn | p Ppl | Shift+P Pane | [/] Page | Enter Open | t Dash | c Courses | q Quit"
     } else {
         "[/] Page | Enter Open | t Dash | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
     };
