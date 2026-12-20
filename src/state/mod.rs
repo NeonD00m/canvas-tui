@@ -179,6 +179,11 @@ pub enum AppEffect {
     None,
     Load(LoadRequest),
     Download(DownloadRequest),
+    StartDownload {
+        course: Id,
+        file: Id,
+        intent: TransferIntent,
+    },
     CancelTransfer,
     OpenPath(PathBuf),
     OpenUrl(Box<str>),

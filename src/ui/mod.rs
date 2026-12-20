@@ -35,6 +35,7 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
     if ctrl {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => Some(Action::Quit),
+            KeyCode::Char('x') | KeyCode::Char('X') => Some(Action::CancelTransfer),
             KeyCode::Char('t') | KeyCode::Char('T') if app.editor.is_none() => Some(Action::NewTab),
             KeyCode::Char('w') | KeyCode::Char('W') if app.editor.is_none() => {
                 Some(Action::CloseTab)
@@ -86,6 +87,13 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         KeyCode::Char('g') if course_id.is_some() => {
             course_id.map(|course| Action::Navigate(Route::Grades { course }))
         }
+        KeyCode::Char('f') if course_id.is_some() => course_id.map(|course| {
+            Action::Navigate(Route::Files {
+                course,
+                folder: None,
+            })
+        }),
+        KeyCode::Char('d') if course_id.is_some() => Some(Action::DownloadSelected),
         KeyCode::Char('P') => Some(Action::SwapPane),
         KeyCode::Char('p') if shift => Some(Action::SwapPane),
         KeyCode::Char('{') => Some(Action::ShiftPastWindow(1)),
@@ -271,11 +279,7 @@ fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 &tab.what_if,
                 app.editor.as_ref(),
             ),
-            _ => {
-                let p = Paragraph::new("View renderer not wired in this commit.")
-                    .block(Block::default().borders(Borders::ALL).title(" View "));
-                frame.render_widget(p, area);
-            }
+            ViewData::Files(fv) => files::render(frame, area, fv, &tab.current, &app.transfer),
         },
     }
 }
@@ -303,9 +307,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else if on_dashboard {
         "u/e/x/o Lanes | Shift+[/] Past | [/] Page | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
     } else if matches!(tab.map(|t| &t.current.route), Some(Route::Grades { .. })) {
-        "Enter Edit | Del Clear | v Mode | h/m/a/p/g Nav | t Dash | c Courses | Alt+←/→ Hist | q Quit"
+        "Enter Edit | Del Clear | v Mode | h/m/a/p/g/f Nav | t Dash | c Courses | Alt+←/→ Hist | q Quit"
+    } else if matches!(tab.map(|t| &t.current.route), Some(Route::Files { .. })) {
+        "Enter Open | d Save | Shift+P Pane | [/] Page | Ctrl+X Cancel | h/m/a/p/g/f Nav | q Quit"
     } else if on_course {
-        "h Home | m Mod | a Asgn | p Ppl | g Grd | Shift+P Pane | [/] Page | Enter Open | t Dash | q Quit"
+        "h Home | m Mod | a Asgn | p Ppl | g Grd | f Files | Shift+P Pane | [/] Page | Enter Open | q Quit"
     } else {
         "[/] Page | Enter Open | t Dash | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
     };

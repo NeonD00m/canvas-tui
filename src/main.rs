@@ -7,6 +7,8 @@ mod state;
 mod terminal;
 mod ui;
 
+use std::path::PathBuf;
+
 use chrono::Local;
 use crossterm::event::Event;
 use tokio::runtime::Builder;
@@ -15,12 +17,22 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::client::CanvasClient;
+use crate::api::files::{is_safe_to_open, open_saved_file};
 use crate::config::load_config;
 use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Identity};
 use crate::state::load::load_view;
 use crate::state::reduce::{Action, install_load_reply, reduce};
-use crate::state::{AppEffect, AppState, LoadReply, LoadRequest, Session};
+use crate::state::{
+    AppEffect, AppState, DownloadRequest, LoadReply, LoadRequest, Session, TransferIntent,
+    TransferState,
+};
 use crate::terminal::{TerminalGuard, drain_events};
+
+struct TransferJob {
+    intent: TransferIntent,
+    handle: JoinHandle<()>,
+    rx: oneshot::Receiver<ApiResult<PathBuf>>,
+}
 
 fn main() -> anyhow::Result<()> {
     let runtime = Builder::new_current_thread()
@@ -63,6 +75,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let mut view_job: Option<(JoinHandle<()>, oneshot::Receiver<LoadReply>)> = None;
+    let mut transfer_job: Option<TransferJob> = None;
+    let mut next_transfer_id: u64 = 1;
 
     let mut term = TerminalGuard::enter()?;
     let mut last_size = term.capped_size()?;
@@ -134,6 +148,56 @@ async fn run() -> anyhow::Result<()> {
             }
         }
 
+        if let Some(job) = transfer_job.as_mut() {
+            match job.rx.try_recv() {
+                Ok(Ok(saved_path)) => {
+                    let finished = transfer_job.take().expect("transfer job");
+                    let _ = finished.handle.await;
+                    if finished.intent == TransferIntent::Open {
+                        if is_safe_to_open(&saved_path) {
+                            match open_saved_file(saved_path.clone()).await {
+                                Ok(()) => {
+                                    app.set_status(format!("Opened {}", saved_path.display()));
+                                }
+                                Err(err) => {
+                                    app.set_status(format!(
+                                        "Saved {} (open failed: {})",
+                                        saved_path.display(),
+                                        err.message
+                                    ));
+                                }
+                            }
+                        } else {
+                            app.set_status(format!(
+                                "Saved {} (save-only file type)",
+                                saved_path.display()
+                            ));
+                        }
+                    } else {
+                        app.set_status(format!("Saved {}", saved_path.display()));
+                    }
+                    app.transfer = TransferState::Saved(saved_path);
+                    dirty = true;
+                }
+                Ok(Err(err)) => {
+                    let finished = transfer_job.take().expect("transfer job");
+                    let _ = finished.handle.await;
+                    app.set_status(format!("Download failed: {}", err.message));
+                    app.transfer = TransferState::Failed(err);
+                    dirty = true;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    transfer_job = None;
+                    app.transfer = TransferState::Failed(ApiError::new(
+                        ApiErrorKind::Transport,
+                        "Download task terminated unexpectedly",
+                    ));
+                    dirty = true;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
         drain_events(&mut events, limits::MAX_EVENTS_PER_TICK)?;
 
         for event in events.drain(..) {
@@ -141,10 +205,86 @@ async fn run() -> anyhow::Result<()> {
                 Event::Key(key) => {
                     if let Some(action) = ui::key_to_action(key, &app) {
                         let effect = reduce(&mut app, action, today);
-                        if let AppEffect::Load(req) = effect
-                            && let Some(c) = &client
-                        {
-                            start_view_job(&mut view_job, c, req).await;
+                        match effect {
+                            AppEffect::Load(req) => {
+                                if let Some(c) = &client {
+                                    start_view_job(&mut view_job, c, req).await;
+                                }
+                            }
+                            AppEffect::StartDownload {
+                                course,
+                                file,
+                                intent,
+                            } => {
+                                if let Some(c) = &client {
+                                    match &cfg.download_dir {
+                                        Some(dir) => {
+                                            let req = DownloadRequest {
+                                                course,
+                                                file,
+                                                directory: dir.clone(),
+                                            };
+                                            let id = next_transfer_id;
+                                            next_transfer_id = next_transfer_id.wrapping_add(1);
+                                            start_transfer_job(&mut transfer_job, c, req, intent)
+                                                .await;
+                                            app.transfer = TransferState::Running { id, intent };
+                                            app.set_status("Downloading file… (Ctrl+X to cancel)");
+                                        }
+                                        None => {
+                                            let msg = cfg.download_dir_error.as_deref().unwrap_or(
+                                                "No valid download directory configured",
+                                            );
+                                            let err = ApiError::new(ApiErrorKind::LocalIo, msg);
+                                            app.set_status(format!(
+                                                "Download unavailable: {}",
+                                                err.message
+                                            ));
+                                            app.transfer = TransferState::Failed(err);
+                                        }
+                                    }
+                                }
+                            }
+                            AppEffect::Download(req) => {
+                                if let Some(c) = &client {
+                                    let id = next_transfer_id;
+                                    next_transfer_id = next_transfer_id.wrapping_add(1);
+                                    start_transfer_job(
+                                        &mut transfer_job,
+                                        c,
+                                        req,
+                                        TransferIntent::Save,
+                                    )
+                                    .await;
+                                    app.transfer = TransferState::Running {
+                                        id,
+                                        intent: TransferIntent::Save,
+                                    };
+                                }
+                            }
+                            AppEffect::CancelTransfer => {
+                                if let Some(job) = transfer_job.take() {
+                                    job.handle.abort();
+                                    let _ = job.handle.await;
+                                    app.transfer = TransferState::Idle;
+                                    app.set_status("Download cancelled");
+                                }
+                            }
+                            AppEffect::OpenPath(path) => {
+                                if is_safe_to_open(&path) {
+                                    let _ = open_saved_file(path).await;
+                                }
+                            }
+                            AppEffect::OpenUrl(url) => {
+                                if url.starts_with("https://") || url.starts_with("http://") {
+                                    let url_s = url.into_string();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = open::that_detached(url_s);
+                                    })
+                                    .await;
+                                }
+                            }
+                            AppEffect::None => {}
                         }
                         dirty = true;
                         if app.quit {
@@ -172,9 +312,32 @@ async fn run() -> anyhow::Result<()> {
         handle.abort();
         let _ = handle.await;
     }
+    if let Some(job) = transfer_job.take() {
+        job.handle.abort();
+        let _ = job.handle.await;
+    }
 
     term.restore();
     Ok(())
+}
+
+async fn start_transfer_job(
+    slot: &mut Option<TransferJob>,
+    client: &CanvasClient,
+    request: DownloadRequest,
+    intent: TransferIntent,
+) {
+    if let Some(job) = slot.take() {
+        job.handle.abort();
+        let _ = job.handle.await;
+    }
+    let (tx, rx) = oneshot::channel();
+    let client = client.clone();
+    let handle = tokio::spawn(async move {
+        let res = client.download(request).await;
+        let _ = tx.send(res);
+    });
+    *slot = Some(TransferJob { intent, handle, rx });
 }
 
 async fn start_view_job(

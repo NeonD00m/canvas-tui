@@ -3,10 +3,11 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use crate::api::client::CanvasClient;
 use crate::limits;
 use crate::models::assignment::AssignmentView;
-use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, Page, TimelineRange};
+use crate::models::common::{ApiErrorKind, ApiResult, Id, Page, TimelineRange};
 use crate::models::content::{ModuleView, SyllabusView};
 use crate::models::dashboard::DashboardView;
 use crate::models::document::TextDocument;
+use crate::models::files::{FileView, FolderRow};
 use crate::models::grades::{GradeMode, GradeReport, GradeView};
 use crate::state::navigation::{DashboardLane, HomeKind, NavEntry, PageAt, Route};
 use crate::state::{HomeBody, LoadPayload, LoadReply, LoadRequest, ViewData};
@@ -103,11 +104,41 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiRe
                 })),
             })
         }
-        _ => Err(ApiError::new(
-            ApiErrorKind::InvalidResponse,
-            format!("{} view wires in a later commit", entry.route.label()),
-        )),
+        Route::Files { course, folder } => {
+            let view = load_files(client, *course, *folder, entry).await?;
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Files(view)),
+            })
+        }
     }
+}
+
+async fn load_files(
+    client: &CanvasClient,
+    course: Id,
+    folder_override: Option<Id>,
+    entry: &NavEntry,
+) -> ApiResult<FileView> {
+    let folder = match folder_override {
+        Some(id) => FolderRow {
+            id,
+            name: format!("Folder {id}").into_boxed_str(),
+            parent_folder_id: None,
+            folders_count: None,
+            files_count: None,
+            locked_for_user: false,
+        },
+        None => client.root_folder(course).await?,
+    };
+    let folders = client.folders(folder.id, &entry.pages[0]).await;
+    let files = client.files(folder.id, &entry.pages[1]).await;
+    Ok(FileView {
+        folder,
+        folders,
+        files,
+    })
 }
 
 async fn load_course_home(

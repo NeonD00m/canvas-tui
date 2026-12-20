@@ -9,7 +9,8 @@ use crate::state::navigation::{
     DashboardLane, HomeKind, NavEntry, PageAt, PageRef, Pane, Route, TabId, TabState,
 };
 use crate::state::{
-    AppEffect, AppState, HomeBody, LoadReply, LoadRequest, Screen, Session, ViewData,
+    AppEffect, AppState, HomeBody, LoadReply, LoadRequest, Screen, Session, TransferIntent,
+    TransferState, ViewData,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub enum Action {
     NextPage,
     SmallerPageRetry,
     Activate,
+    DownloadSelected,
+    CancelTransfer,
     ToggleGradeMode,
     ClearScoreOverride,
     EditorPush(char),
@@ -155,6 +158,15 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
         Action::NextPage => step_page(app, true),
         Action::SmallerPageRetry => retry_smaller_page(app),
         Action::Activate => activate_selected(app, today),
+        Action::DownloadSelected => download_selected(app, TransferIntent::Save),
+        Action::CancelTransfer => {
+            if matches!(app.transfer, TransferState::Running { .. }) {
+                app.set_status("Cancelling download…");
+                AppEffect::CancelTransfer
+            } else {
+                AppEffect::None
+            }
+        }
         Action::ToggleGradeMode => {
             let Some(idx) = app.active_tab_index() else {
                 return AppEffect::None;
@@ -336,6 +348,7 @@ fn has_secondary_pane(screen: &Screen) -> bool {
             view.as_ref(),
             ViewData::Modules(_)
                 | ViewData::Assignment(_)
+                | ViewData::Files(_)
                 | ViewData::CourseHome {
                     body: HomeBody::Modules(_) | HomeBody::Syllabus(_),
                     ..
@@ -358,6 +371,11 @@ pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
         ViewData::Roster(page) => (page.rows.len(), 0),
         ViewData::Grades(gv) => (crate::ui::grades::row_count(gv), 0),
         ViewData::Modules(mv) => module_view_counts(mv),
+        ViewData::Files(fv) => {
+            let f0 = fv.folders.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+            let f1 = fv.files.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+            (f0, f1)
+        }
         ViewData::Page(doc) | ViewData::Announcement(doc) => (doc.lines.len().max(1), 0),
         ViewData::Assignment(v) => {
             let mut right = 6usize;
@@ -382,7 +400,6 @@ pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
             HomeBody::Assignments(page) => (page.rows.len(), 0),
             HomeBody::Unavailable(_) => (0, 0),
         },
-        _ => (0, 0),
     }
 }
 
@@ -402,6 +419,21 @@ fn view_page_cursors(view: &ViewData, pane: Pane) -> (Option<PageCursor>, Option
         ViewData::Courses(page) => (page.prev.clone(), page.next.clone()),
         ViewData::Roster(page) => (page.prev.clone(), page.next.clone()),
         ViewData::Modules(mv) => module_page_cursors(mv, pane),
+        ViewData::Files(fv) => {
+            if pane == Pane::Primary {
+                fv.folders
+                    .as_ref()
+                    .ok()
+                    .map(|p| (p.prev.clone(), p.next.clone()))
+                    .unwrap_or((None, None))
+            } else {
+                fv.files
+                    .as_ref()
+                    .ok()
+                    .map(|p| (p.prev.clone(), p.next.clone()))
+                    .unwrap_or((None, None))
+            }
+        }
         ViewData::CourseHome { body, .. } => match body {
             HomeBody::Feed(page) => (page.prev.clone(), page.next.clone()),
             HomeBody::Modules(mv) => module_page_cursors(mv, pane),
@@ -505,6 +537,11 @@ enum ActivateOutcome {
     Navigate(Route),
     ToggleModule(crate::models::common::Id),
     OpenScoreEditor(crate::models::common::Id, crate::models::common::Id),
+    Download {
+        course: crate::models::common::Id,
+        file: crate::models::common::Id,
+        intent: TransferIntent,
+    },
     OpenUrl(Box<str>),
 }
 
@@ -548,6 +585,34 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
                     .unwrap_or(ActivateOutcome::None),
                 ViewData::Grades(gv) => crate::ui::grades::selected_assignment(gv, selected)
                     .map(|assignment| ActivateOutcome::OpenScoreEditor(gv.data.course, assignment))
+                    .unwrap_or(ActivateOutcome::None),
+                ViewData::Files(fv) => course
+                    .map(|c| {
+                        if pane == Pane::Primary {
+                            fv.folders
+                                .as_ref()
+                                .ok()
+                                .and_then(|p| p.rows.get(selected))
+                                .map(|folder| {
+                                    ActivateOutcome::Navigate(Route::Files {
+                                        course: c,
+                                        folder: Some(folder.id),
+                                    })
+                                })
+                                .unwrap_or(ActivateOutcome::None)
+                        } else {
+                            fv.files
+                                .as_ref()
+                                .ok()
+                                .and_then(|p| p.rows.get(selected))
+                                .map(|file| ActivateOutcome::Download {
+                                    course: c,
+                                    file: file.id,
+                                    intent: TransferIntent::Open,
+                                })
+                                .unwrap_or(ActivateOutcome::None)
+                        }
+                    })
                     .unwrap_or(ActivateOutcome::None),
                 ViewData::CourseHome { course, body } => match body {
                     HomeBody::Feed(page) => page
@@ -632,7 +697,70 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
             app.set_status("Editing What-If score (Enter save, Esc cancel, empty clears)");
             AppEffect::None
         }
+        ActivateOutcome::Download {
+            course,
+            file,
+            intent,
+        } => {
+            if matches!(app.transfer, TransferState::Running { .. }) {
+                app.set_status("A download is already running (Ctrl+X to cancel)");
+                return AppEffect::None;
+            }
+            AppEffect::StartDownload {
+                course,
+                file,
+                intent,
+            }
+        }
         ActivateOutcome::OpenUrl(url) => AppEffect::OpenUrl(url),
+    }
+}
+
+fn download_selected(app: &mut AppState, intent: TransferIntent) -> AppEffect {
+    let target = match &app.screen {
+        Screen::Ready { view, .. } => {
+            let Some(tab) = app.active_tab() else {
+                return AppEffect::None;
+            };
+            let Some(course) = tab.current.route.course_id() else {
+                return AppEffect::None;
+            };
+            let pane = tab.current.pane;
+            let selected = tab.current.active_scroll().selected;
+            match view.as_ref() {
+                ViewData::Files(fv) if pane == Pane::Secondary => fv
+                    .files
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.rows.get(selected))
+                    .map(|f| (course, f.id)),
+                ViewData::Modules(mv)
+                | ViewData::CourseHome {
+                    body: HomeBody::Modules(mv),
+                    ..
+                } if pane == Pane::Secondary => mv
+                    .items
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|p| p.rows.get(selected))
+                    .filter(|i| i.kind == ModuleItemKind::File)
+                    .and_then(|i| i.content_id.map(|id| (course, id))),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((course, file)) = target else {
+        return AppEffect::None;
+    };
+    if matches!(app.transfer, TransferState::Running { .. }) {
+        app.set_status("A download is already running (Ctrl+X to cancel)");
+        return AppEffect::None;
+    }
+    AppEffect::StartDownload {
+        course,
+        file,
+        intent,
     }
 }
 
@@ -675,6 +803,14 @@ fn resolve_module_activate(
         ModuleItemKind::Discussion => item
             .content_id
             .map(|topic| ActivateOutcome::Navigate(Route::Announcement { course, topic }))
+            .unwrap_or(ActivateOutcome::None),
+        ModuleItemKind::File => item
+            .content_id
+            .map(|file| ActivateOutcome::Download {
+                course,
+                file,
+                intent: TransferIntent::Open,
+            })
             .unwrap_or(ActivateOutcome::None),
         _ => item
             .html_url
