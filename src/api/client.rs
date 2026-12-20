@@ -100,6 +100,11 @@ impl CanvasClient {
         validate_client_base(&base)?;
 
         let http = reqwest::Client::builder()
+            .user_agent(concat!(
+                env!("CARGO_PKG_NAME"),
+                "/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits::CONNECT_TIMEOUT)
             .read_timeout(limits::IDLE_READ_TIMEOUT)
@@ -1199,6 +1204,9 @@ mod tests {
 
         let reqs = server.requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
+        let expected_ua = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+        assert_eq!(reqs[0].header("user-agent"), Some(expected_ua));
+        assert_eq!(reqs[1].header("user-agent"), Some(expected_ua));
         assert_eq!(reqs[0].header("authorization"), Some("Bearer my-pat"));
         assert_eq!(reqs[0].header("cookie"), None);
         assert_eq!(reqs[1].header("cookie"), Some("sid=xyz"));
