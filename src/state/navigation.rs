@@ -177,10 +177,22 @@ impl Scroll {
             self.top = max_top;
         }
         if self.selected < self.top {
-            self.top = self.selected;
+            self.selected = self.top;
         } else if self.selected >= self.top + viewport_rows {
             self.top = self.selected + 1 - viewport_rows;
         }
+    }
+
+    pub fn clamp_top(&mut self, total_lines: usize, viewport_rows: usize) {
+        let max_top = if viewport_rows == 0 {
+            total_lines.saturating_sub(1)
+        } else {
+            total_lines.saturating_sub(viewport_rows)
+        };
+        if self.top > max_top {
+            self.top = max_top;
+        }
+        self.selected = self.top;
     }
 }
 
@@ -196,6 +208,7 @@ pub struct NavEntry {
     pub pane: Pane,
     pub pages: [PageAt; 2],
     pub scroll: [Scroll; 2],
+    pub link_idx: usize,
     pub expanded_module: Option<Id>,
 }
 
@@ -212,6 +225,7 @@ impl NavEntry {
             pane: Pane::Primary,
             pages: [PageAt::first(), PageAt::first()],
             scroll: [Scroll::default(), Scroll::default()],
+            link_idx: 0,
             expanded_module: None,
         }
     }
@@ -227,6 +241,7 @@ impl NavEntry {
     pub fn reset_positions(&mut self) {
         self.pages = [PageAt::first(), PageAt::first()];
         self.scroll = [Scroll::default(), Scroll::default()];
+        self.link_idx = 0;
         self.expanded_module = None;
     }
 

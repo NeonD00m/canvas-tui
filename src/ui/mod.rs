@@ -7,7 +7,9 @@ pub mod dashboard;
 pub mod files;
 pub mod grades;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,9 +18,9 @@ use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::limits;
 use crate::models::common::ApiErrorKind;
-use crate::state::navigation::{CourseScope, DashboardLane, HomeKind, Route};
-use crate::state::reduce::Action;
-use crate::state::{AppState, Screen, Session, ViewData};
+use crate::state::navigation::{CourseScope, DashboardLane, HomeKind, Pane, Route};
+use crate::state::reduce::{Action, active_document};
+use crate::state::{AppState, HomeBody, PaneMetrics, Screen, Session, ViewData};
 use crate::terminal::cap_viewport;
 
 /// Translate a Crossterm key event into a reducer action.
@@ -118,6 +120,13 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         KeyCode::Char('p') if course_id.is_some() => {
             course_id.map(|course| Action::Navigate(Route::Roster { course }))
         }
+        KeyCode::Char('N') => Some(Action::CycleLink(-1)),
+        KeyCode::Char('n') if shift => Some(Action::CycleLink(-1)),
+        KeyCode::Char('n') => Some(Action::CycleLink(1)),
+        KeyCode::Char('O') => Some(Action::OpenCurrentRouteInBrowser),
+        KeyCode::Char('o') if shift => Some(Action::OpenCurrentRouteInBrowser),
+        KeyCode::Char('o') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Todo)),
+        KeyCode::Char('o') => Some(Action::OpenSelectedLinkInBrowser),
         KeyCode::Char('p') if on_courses => Some(Action::SetCourseScope(CourseScope::Present)),
         KeyCode::Char('f') if on_courses => Some(Action::SetCourseScope(CourseScope::Future)),
         KeyCode::Char('x') if on_courses => Some(Action::SetCourseScope(CourseScope::Past)),
@@ -126,13 +135,148 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         }
         KeyCode::Char('e') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Recent)),
         KeyCode::Char('x') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Past)),
-        KeyCode::Char('o') if on_dashboard => Some(Action::SetDashboardLane(DashboardLane::Todo)),
         KeyCode::Char('s') => Some(Action::SmallerPageRetry),
         KeyCode::Char('q') => Some(Action::Quit),
         KeyCode::Char('c') => Some(Action::Navigate(Route::Courses)),
         KeyCode::Char('t') => Some(Action::Navigate(Route::Dashboard)),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char(d @ '1'..='9') => Some(Action::SelectTab((d as u8 - b'0') as usize)),
+        _ => None,
+    }
+}
+
+/// Update plain-value geometry for the active view's content panes (zero widgets retained).
+pub fn update_pane_metrics(app: &mut AppState, frame_area: Rect) {
+    let area = cap_viewport(frame_area);
+    let body = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area)[1];
+
+    let inner_of = |r: Rect| PaneMetrics {
+        x: r.x.saturating_add(1),
+        y: r.y.saturating_add(1),
+        width: r.width.saturating_sub(2),
+        height: r.height.saturating_sub(2),
+    };
+
+    let (p0, p1) = match &app.screen {
+        Screen::Ready { view, .. } => match view.as_ref() {
+            ViewData::Page(_) | ViewData::Announcement(_) => {
+                (inner_of(body), PaneMetrics::default())
+            }
+            ViewData::CourseHome { course, body: hb } => {
+                let future_start = course.start_at.filter(|s| *s > chrono::Utc::now());
+                let notice_h = u16::from(future_start.is_some() && body.height >= 6);
+                let hb_area = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Length(notice_h),
+                        Constraint::Length(1),
+                        Constraint::Min(0),
+                    ])
+                    .split(body)[3];
+                match hb {
+                    HomeBody::Wiki(_) => (inner_of(hb_area), PaneMetrics::default()),
+                    HomeBody::Syllabus(_) => {
+                        let dir = if hb_area.width >= 80 {
+                            Direction::Horizontal
+                        } else {
+                            Direction::Vertical
+                        };
+                        let panes = Layout::default()
+                            .direction(dir)
+                            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                            .split(hb_area);
+                        (inner_of(panes[0]), inner_of(panes[1]))
+                    }
+                    _ => (inner_of(hb_area), PaneMetrics::default()),
+                }
+            }
+            ViewData::Assignment(v) => {
+                let header_lines = 3 + u16::from(v.detail.locked_for_user);
+                let header_h = if body.height > 6 {
+                    body.height.min(header_lines.saturating_add(2))
+                } else {
+                    body.height
+                };
+                let rest = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(header_h), Constraint::Min(0)])
+                    .split(body)[1];
+                let panes = if rest.width >= 90 {
+                    Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+                        .split(rest)
+                } else {
+                    Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                        .split(rest)
+                };
+                (inner_of(panes[0]), inner_of(panes[1]))
+            }
+            _ => (inner_of(body), PaneMetrics::default()),
+        },
+        _ => (PaneMetrics::default(), PaneMetrics::default()),
+    };
+    app.pane_metrics = [p0, p1];
+}
+
+/// Translate an opt-in Crossterm mouse event into a reducer action.
+pub fn mouse_to_action(mouse: MouseEvent, app: &AppState) -> Option<Action> {
+    if app.editor.is_some() {
+        return None;
+    }
+    let col = mouse.column;
+    let row = mouse.row;
+    let hovered_pane = if app.pane_metrics[1].height > 0 && app.pane_metrics[1].contains(col, row) {
+        Pane::Secondary
+    } else if app.pane_metrics[0].contains(col, row) {
+        Pane::Primary
+    } else {
+        app.active_tab()?.current.pane
+    };
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => Some(Action::ScrollPane {
+            pane: hovered_pane,
+            delta: -3,
+        }),
+        MouseEventKind::ScrollDown => Some(Action::ScrollPane {
+            pane: hovered_pane,
+            delta: 3,
+        }),
+        MouseEventKind::Down(MouseButton::Left) => {
+            let Screen::Ready { view, .. } = &app.screen else {
+                return None;
+            };
+            let tab = app.active_tab()?;
+            let metrics = app.pane_metrics[hovered_pane.index()];
+            if !metrics.contains(col, row) {
+                return None;
+            }
+            let doc = active_document(view, hovered_pane)?;
+            let rel_col = usize::from(col - metrics.x);
+            let rel_row = usize::from(row - metrics.y);
+            let top = tab.current.scroll[hovered_pane.index()].top;
+            let idx = content::hit_test_document_link(
+                doc,
+                usize::from(metrics.width),
+                usize::from(metrics.height),
+                top,
+                rel_col,
+                rel_row,
+            )?;
+            Some(Action::OpenLink(idx))
+        }
         _ => None,
     }
 }
@@ -274,7 +418,15 @@ fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             }
             ViewData::Modules(mv) => content::render_modules(frame, area, mv, &tab.current),
             ViewData::Page(doc) | ViewData::Announcement(doc) => {
-                content::render_document(frame, area, doc, tab.current.scroll[0])
+                let active_link = (!doc.links.is_empty())
+                    .then_some(tab.current.link_idx.min(doc.links.len().saturating_sub(1)));
+                content::render_document_with_links(
+                    frame,
+                    area,
+                    doc,
+                    tab.current.scroll[0],
+                    active_link,
+                );
             }
             ViewData::Roster(page) => content::render_roster(frame, area, page, &tab.current),
             ViewData::Assignment(v) => assignment::render(frame, area, v, &tab.current),
@@ -321,9 +473,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else if matches!(tab.map(|t| &t.current.route), Some(Route::Files { .. })) {
         "Enter Open | d Save | Shift+P Pane | [/] Page | Ctrl+X Cancel | h/m/a/p/g/f Nav | q Quit"
     } else if on_course {
-        "h Home | m Mod | a Asgn | p Ppl | g Grd | f Files | Shift+P Pane | [/] Page | Enter Open | q Quit"
+        "h/m/a/p/g/f Nav | ↑/↓ Scroll | n/N Link | o/O Browser | Shift+P Pane | Enter Open | q Quit"
     } else {
-        "[/] Page | Enter Open | t Dash | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+        "[/] Page | Enter Open | O Browser | t Dash | c Courses | r Reload | Ctrl+T/W Tab | q Quit"
     };
     let footer = Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);

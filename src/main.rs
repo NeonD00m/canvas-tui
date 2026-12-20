@@ -54,6 +54,7 @@ async fn run() -> anyhow::Result<()> {
 
     let today = Local::now().date_naive();
     let mut app = AppState::new(today);
+    app.base_origin = cfg.base_url.clone().into_boxed_str();
     let mut identity_rx: Option<oneshot::Receiver<ApiResult<Identity>>> = None;
     let mut identity_job: Option<JoinHandle<()>> = None;
 
@@ -78,7 +79,7 @@ async fn run() -> anyhow::Result<()> {
     let mut transfer_job: Option<TransferJob> = None;
     let mut next_transfer_id: u64 = 1;
 
-    let mut term = TerminalGuard::enter()?;
+    let mut term = TerminalGuard::enter_with_mouse(cfg.mouse)?;
     let mut last_size = term.capped_size()?;
     let mut events = Vec::with_capacity(limits::MAX_EVENTS_PER_TICK);
     let mut dirty = true;
@@ -88,6 +89,7 @@ async fn run() -> anyhow::Result<()> {
 
     while !app.quit {
         if dirty {
+            ui::update_pane_metrics(&mut app, last_size);
             term.terminal_mut().draw(|frame| ui::render(frame, &app))?;
             dirty = false;
         }
@@ -201,105 +203,103 @@ async fn run() -> anyhow::Result<()> {
         drain_events(&mut events, limits::MAX_EVENTS_PER_TICK)?;
 
         for event in events.drain(..) {
-            match event {
-                Event::Key(key) => {
-                    if let Some(action) = ui::key_to_action(key, &app) {
-                        let effect = reduce(&mut app, action, today);
-                        match effect {
-                            AppEffect::Load(req) => {
-                                if let Some(c) = &client {
-                                    start_view_job(&mut view_job, c, req).await;
-                                }
-                            }
-                            AppEffect::StartDownload {
-                                course,
-                                file,
-                                intent,
-                            } => {
-                                if let Some(c) = &client {
-                                    match &cfg.download_dir {
-                                        Some(dir) => {
-                                            let req = DownloadRequest {
-                                                course,
-                                                file,
-                                                directory: dir.clone(),
-                                            };
-                                            let id = next_transfer_id;
-                                            next_transfer_id = next_transfer_id.wrapping_add(1);
-                                            start_transfer_job(&mut transfer_job, c, req, intent)
-                                                .await;
-                                            app.transfer = TransferState::Running { id, intent };
-                                            app.set_status("Downloading file… (Ctrl+X to cancel)");
-                                        }
-                                        None => {
-                                            let msg = cfg.download_dir_error.as_deref().unwrap_or(
-                                                "No valid download directory configured",
-                                            );
-                                            let err = ApiError::new(ApiErrorKind::LocalIo, msg);
-                                            app.set_status(format!(
-                                                "Download unavailable: {}",
-                                                err.message
-                                            ));
-                                            app.transfer = TransferState::Failed(err);
-                                        }
-                                    }
-                                }
-                            }
-                            AppEffect::Download(req) => {
-                                if let Some(c) = &client {
-                                    let id = next_transfer_id;
-                                    next_transfer_id = next_transfer_id.wrapping_add(1);
-                                    start_transfer_job(
-                                        &mut transfer_job,
-                                        c,
-                                        req,
-                                        TransferIntent::Save,
-                                    )
-                                    .await;
-                                    app.transfer = TransferState::Running {
-                                        id,
-                                        intent: TransferIntent::Save,
-                                    };
-                                }
-                            }
-                            AppEffect::CancelTransfer => {
-                                if let Some(job) = transfer_job.take() {
-                                    job.handle.abort();
-                                    let _ = job.handle.await;
-                                    app.transfer = TransferState::Idle;
-                                    app.set_status("Download cancelled");
-                                }
-                            }
-                            AppEffect::OpenPath(path) => {
-                                if is_safe_to_open(&path) {
-                                    let _ = open_saved_file(path).await;
-                                }
-                            }
-                            AppEffect::OpenUrl(url) => {
-                                if url.starts_with("https://") || url.starts_with("http://") {
-                                    let url_s = url.into_string();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = open::that_detached(url_s);
-                                    })
-                                    .await;
-                                }
-                            }
-                            AppEffect::None => {}
-                        }
-                        dirty = true;
-                        if app.quit {
-                            break;
-                        }
-                    }
-                }
+            let maybe_action = match event {
+                Event::Key(key) => ui::key_to_action(key, &app),
+                Event::Mouse(mouse) if cfg.mouse => ui::mouse_to_action(mouse, &app),
                 Event::Resize(cols, rows) => {
                     let capped = term.resize_capped(cols, rows)?;
                     if capped != last_size {
                         last_size = capped;
+                        ui::update_pane_metrics(&mut app, last_size);
                         dirty = true;
                     }
+                    None
                 }
-                _ => {}
+                _ => None,
+            };
+
+            if let Some(action) = maybe_action {
+                let effect = reduce(&mut app, action, today);
+                match effect {
+                    AppEffect::Load(req) => {
+                        if let Some(c) = &client {
+                            start_view_job(&mut view_job, c, req).await;
+                        }
+                    }
+                    AppEffect::StartDownload {
+                        course,
+                        file,
+                        intent,
+                    } => {
+                        if let Some(c) = &client {
+                            match &cfg.download_dir {
+                                Some(dir) => {
+                                    let req = DownloadRequest {
+                                        course,
+                                        file,
+                                        directory: dir.clone(),
+                                    };
+                                    let id = next_transfer_id;
+                                    next_transfer_id = next_transfer_id.wrapping_add(1);
+                                    start_transfer_job(&mut transfer_job, c, req, intent).await;
+                                    app.transfer = TransferState::Running { id, intent };
+                                    app.set_status("Downloading file… (Ctrl+X to cancel)");
+                                }
+                                None => {
+                                    let msg = cfg
+                                        .download_dir_error
+                                        .as_deref()
+                                        .unwrap_or("No valid download directory configured");
+                                    let err = ApiError::new(ApiErrorKind::LocalIo, msg);
+                                    app.set_status(format!(
+                                        "Download unavailable: {}",
+                                        err.message
+                                    ));
+                                    app.transfer = TransferState::Failed(err);
+                                }
+                            }
+                        }
+                    }
+                    AppEffect::Download(req) => {
+                        if let Some(c) = &client {
+                            let id = next_transfer_id;
+                            next_transfer_id = next_transfer_id.wrapping_add(1);
+                            start_transfer_job(&mut transfer_job, c, req, TransferIntent::Save)
+                                .await;
+                            app.transfer = TransferState::Running {
+                                id,
+                                intent: TransferIntent::Save,
+                            };
+                        }
+                    }
+                    AppEffect::CancelTransfer => {
+                        if let Some(job) = transfer_job.take() {
+                            job.handle.abort();
+                            let _ = job.handle.await;
+                            app.transfer = TransferState::Idle;
+                            app.set_status("Download cancelled");
+                        }
+                    }
+                    AppEffect::OpenPath(path) => {
+                        if is_safe_to_open(&path) {
+                            let _ = open_saved_file(path).await;
+                        }
+                    }
+                    AppEffect::OpenUrl(url) => {
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            let url_s = url.into_string();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = open::that_detached(url_s);
+                            })
+                            .await;
+                        }
+                    }
+                    AppEffect::None => {}
+                }
+                dirty = true;
+                if app.quit {
+                    break;
+                }
             }
         }
     }

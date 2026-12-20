@@ -36,6 +36,7 @@ pub struct AppConfig {
     pub auth: Option<AuthHeader>,
     pub download_dir: Option<PathBuf>,
     pub download_dir_error: Option<String>,
+    pub mouse: bool,
 }
 
 impl Default for AppConfig {
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             auth: None,
             download_dir: None,
             download_dir_error: None,
+            mouse: false,
         }
     }
 }
@@ -58,6 +60,7 @@ impl fmt::Debug for AppConfig {
             .field("auth", &self.auth)
             .field("download_dir", &self.download_dir)
             .field("download_dir_error", &self.download_dir_error)
+            .field("mouse", &self.mouse)
             .finish()
     }
 }
@@ -87,6 +90,7 @@ struct FileConfig {
     auth_mode: Option<FileAuthMode>,
     token: Option<String>,
     download_dir: Option<String>,
+    mouse: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -178,6 +182,7 @@ where
         auth: Some(auth),
         download_dir,
         download_dir_error,
+        mouse: file_cfg.mouse.unwrap_or(false),
     })
 }
 

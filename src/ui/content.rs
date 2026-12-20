@@ -22,53 +22,157 @@ use crate::state::navigation::{HomeKind, NavEntry, PageAt, Pane, Scroll};
 /// Render a prepared `TextDocument` reflowed to the viewport width.
 ///
 /// Only visible lines within `area` are constructed as Ratatui `Line` values.
-/// Links are rendered as inert styled text with no clickable URL targets.
 pub fn render_document(frame: &mut Frame<'_>, area: Rect, doc: &TextDocument, scroll: Scroll) {
-    let title = if doc.title.is_empty() {
-        if doc.truncated {
-            " Document [truncated] ".to_owned()
-        } else {
-            " Document ".to_owned()
-        }
-    } else if doc.truncated {
-        format!(" {} [truncated] ", doc.title)
-    } else {
-        format!(" {} ", doc.title)
-    };
-    let block = Block::default().borders(Borders::ALL).title(title);
-    render_document_in_block(frame, area, doc, scroll, block);
+    render_document_with_links(frame, area, doc, scroll, None);
 }
 
-fn render_document_in_block(
+/// Render a prepared `TextDocument` with optional highlighted active link index
+/// and a compact bottom link bar when `doc.links` is non-empty.
+pub fn render_document_with_links(
     frame: &mut Frame<'_>,
     area: Rect,
     doc: &TextDocument,
     scroll: Scroll,
-    block: Block<'_>,
+    active_link: Option<usize>,
 ) {
+    let base_title = if doc.title.is_empty() {
+        "Document"
+    } else {
+        doc.title.as_ref()
+    };
+    let trunc = if doc.truncated { " [truncated]" } else { "" };
+    render_document_titled(
+        frame,
+        area,
+        doc,
+        scroll,
+        active_link,
+        base_title,
+        trunc,
+        Style::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_titled(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    doc: &TextDocument,
+    scroll: Scroll,
+    active_link: Option<usize>,
+    base_title: &str,
+    suffix: &str,
+    border_style: Style,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let has_link_bar = !doc.links.is_empty() && inner_h >= 2;
+    let text_h = if has_link_bar {
+        inner_h.saturating_sub(1)
+    } else {
+        inner_h
+    };
+
+    let reflowed = doc.reflow(inner_w);
+    let total = reflowed.len();
+    let max_top = total.saturating_sub(text_h);
+    let top = scroll.top.min(max_top);
+    let end = (top + text_h).min(total);
+
+    let title = if total > text_h && text_h > 0 {
+        format!(" {base_title}{suffix} [{}-{} / {total}] ", top + 1, end)
+    } else {
+        format!(" {base_title}{suffix} ")
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(border_style);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let reflowed = doc.reflow(inner.width as usize);
+    let (text_area, link_area) = if has_link_bar {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (split[0], Some(split[1]))
+    } else {
+        (inner, None)
+    };
+
     if reflowed.is_empty() {
         let empty = Paragraph::new("No content.").style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(empty, inner);
-        return;
+        frame.render_widget(empty, text_area);
+    } else {
+        let visible: Vec<Line<'_>> = reflowed[top..end]
+            .iter()
+            .map(|line| text_line_to_ratatui_with_link(line, active_link))
+            .collect();
+        frame.render_widget(Paragraph::new(visible), text_area);
     }
 
-    let height = inner.height as usize;
-    let max_top = reflowed.len().saturating_sub(height);
-    let top = scroll.top.min(max_top);
-    let end = (top + height).min(reflowed.len());
+    if let Some(bar_area) = link_area
+        && let Some(idx) = active_link.or(Some(0))
+        && let Some(link) = doc.links.get(idx)
+    {
+        let hint = if link.target.is_canvas_file() {
+            "Enter Open | d Save | o Browser | n/N Link"
+        } else {
+            "Enter/o Open | n/N Link"
+        };
+        let text = format!(
+            "Link [{}/{}]: {} ({}) — {hint}",
+            idx + 1,
+            doc.links.len(),
+            link.label,
+            link.target.kind_label()
+        );
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+            bar_area,
+        );
+    }
+}
 
-    let visible: Vec<Line<'_>> = reflowed[top..end]
-        .iter()
-        .map(text_line_to_ratatui)
-        .collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+/// Compute which link index sits at `(rel_col, rel_row)` inside a rendered document pane.
+pub(crate) fn hit_test_document_link(
+    doc: &TextDocument,
+    width: usize,
+    height: usize,
+    top: usize,
+    rel_col: usize,
+    rel_row: usize,
+) -> Option<usize> {
+    if doc.links.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+    let has_link_bar = height >= 2;
+    let text_h = if has_link_bar { height - 1 } else { height };
+    if rel_row >= text_h {
+        return None;
+    }
+    let reflowed = doc.reflow(width);
+    let max_top = reflowed.len().saturating_sub(text_h);
+    let clamped_top = top.min(max_top);
+    let line = reflowed.get(clamped_top.saturating_add(rel_row))?;
+    let mut col = 0usize;
+    for span in &line.spans {
+        let w = span.text.chars().count();
+        if rel_col >= col && rel_col < col + w {
+            return span.link_index.map(usize::from);
+        }
+        col += w;
+    }
+    None
 }
 
 /// Render a course landing page with persistent course header, navigation
@@ -119,7 +223,14 @@ pub fn render_course_home(
 
     match body {
         HomeBody::Feed(page) => render_feed(frame, body_area, page, entry),
-        HomeBody::Wiki(doc) => render_document(frame, body_area, doc, entry.scroll[0]),
+        HomeBody::Wiki(doc) => render_document_with_links(
+            frame,
+            body_area,
+            doc,
+            entry.scroll[0],
+            (!doc.links.is_empty())
+                .then_some(entry.link_idx.min(doc.links.len().saturating_sub(1))),
+        ),
         HomeBody::Modules(view) => render_modules(frame, body_area, view, entry),
         HomeBody::Syllabus(view) => render_syllabus(frame, body_area, view, entry),
         HomeBody::Assignments(page) => render_assignments_list(frame, body_area, page, entry),
@@ -270,27 +381,30 @@ fn render_syllabus(frame: &mut Frame<'_>, area: Rect, view: &SyllabusView, entry
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
 
-    let doc_title = if view.document.title.is_empty() {
-        if view.document.truncated {
-            " Syllabus [truncated] ".to_owned()
-        } else {
-            " Syllabus ".to_owned()
-        }
-    } else if view.document.truncated {
-        format!(" Syllabus: {} [truncated] ", view.document.title)
+    let base_title = if view.document.title.is_empty() {
+        "Syllabus".to_owned()
     } else {
-        format!(" Syllabus: {} ", view.document.title)
+        format!("Syllabus: {}", view.document.title)
     };
-    let doc_block = Block::default()
-        .borders(Borders::ALL)
-        .title(doc_title)
-        .border_style(pane_border_style(entry.pane == Pane::Primary));
-    render_document_in_block(
+    let suffix = if view.document.truncated {
+        " [truncated]"
+    } else {
+        ""
+    };
+    let active_link = (!view.document.links.is_empty()).then_some(
+        entry
+            .link_idx
+            .min(view.document.links.len().saturating_sub(1)),
+    );
+    render_document_titled(
         frame,
         panes[0],
         &view.document,
         entry.scroll[Pane::Primary.index()],
-        doc_block,
+        active_link,
+        &base_title,
+        suffix,
+        pane_border_style(entry.pane == Pane::Primary),
     );
 
     let sched_block = Block::default()
@@ -728,14 +842,31 @@ pub(crate) fn text_style(style: TextStyle) -> Style {
     }
 }
 
-pub(crate) fn text_line_to_ratatui(line: &TextLine) -> Line<'_> {
+pub(crate) fn text_line_to_ratatui_with_link(
+    line: &TextLine,
+    active_link: Option<usize>,
+) -> Line<'_> {
     if line.spans.is_empty() {
         return Line::from("");
     }
+    let active_u16 = active_link.and_then(|i| u16::try_from(i).ok());
     let spans: Vec<Span<'_>> = line
         .spans
         .iter()
-        .map(|s| Span::styled(s.text.as_ref(), text_style(s.style)))
+        .map(|s| {
+            let mut style = text_style(s.style);
+            if let Some(idx) = s.link_index {
+                if Some(idx) == active_u16 {
+                    style = Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                } else {
+                    style = style.fg(Color::Blue).add_modifier(Modifier::UNDERLINED);
+                }
+            }
+            Span::styled(s.text.as_ref(), style)
+        })
         .collect();
     Line::from(spans)
 }
@@ -1126,47 +1257,58 @@ mod tests {
     fn document_renders_styled_reflow_on_narrow_viewport() {
         let doc = TextDocument {
             title: "Styled".into(),
+            links: Vec::new(),
             lines: vec![TextLine {
                 spans: vec![
                     TextSpan {
                         style: TextStyle::Heading,
                         text: "Heading".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Plain,
                         text: " ".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Strong,
                         text: "BoldWord".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Plain,
                         text: " ".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Emphasis,
                         text: "Italic".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Plain,
                         text: " ".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Code,
                         text: "fn()".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Plain,
                         text: " ".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::LinkText,
                         text: "InertLink".into(),
+                        link_index: None,
                     },
                     TextSpan {
                         style: TextStyle::Plain,
                         text: " extra wrapping words to exceed sixty columns comfortably".into(),
+                        link_index: None,
                     },
                 ],
             }],

@@ -45,6 +45,8 @@ pub const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 1;
 pub const CANONICAL_DOC_WIDTH: usize = 100;
 pub const MAX_HTML_INPUT_BYTES: usize = 64 * 1024;
 pub const MAX_PREPARED_TEXT_BYTES: usize = 96 * 1024;
+pub const MAX_DOC_LINKS: usize = 64;
+pub const MAX_URL_BYTES: usize = 1_024;
 
 // Module display limits (§6 Modules)
 pub const MAX_MODULE_INDENT_LEVEL: usize = 8;

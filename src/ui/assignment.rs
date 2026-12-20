@@ -12,7 +12,7 @@ use crate::models::document::TextDocument;
 use crate::state::navigation::{NavEntry, Pane, Scroll};
 use crate::ui::content::{
     error_kind_label, format_local_timestamp, format_points, pane_border_style,
-    text_line_to_ratatui,
+    render_document_titled,
 };
 
 /// Render the Assignment view with a fixed metadata header and dual scrollable panes:
@@ -61,11 +61,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, view: &AssignmentView, entry: &
         (panes[0], panes[1])
     };
 
+    let active_link = (!view.description.links.is_empty()).then_some(
+        entry
+            .link_idx
+            .min(view.description.links.len().saturating_sub(1)),
+    );
     render_description_pane(
         frame,
         desc_area,
         &view.description,
         entry.scroll[Pane::Primary.index()],
+        active_link,
         entry.pane == Pane::Primary,
     );
     render_submission_and_rubric_pane(
@@ -75,6 +81,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, view: &AssignmentView, entry: &
         entry.scroll[Pane::Secondary.index()],
         entry.pane == Pane::Secondary,
     );
+}
+
+/// Exact rendered line count for the `Submission & Rubric` pane at `width` columns.
+pub fn submission_and_rubric_line_count(view: &AssignmentView, width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    push_submission_section(&mut lines, view, width);
+    lines.push(Line::from(""));
+    let assessments = match &view.submission {
+        Ok(sub) => sub.rubric_assessment.as_slice(),
+        Err(_) => &[],
+    };
+    push_rubric_section(&mut lines, &view.detail, assessments, width);
+    lines.len()
 }
 
 fn build_header_lines(view: &AssignmentView) -> Vec<Line<'_>> {
@@ -160,42 +182,20 @@ fn render_description_pane(
     area: Rect,
     doc: &TextDocument,
     scroll: Scroll,
+    active_link: Option<usize>,
     active: bool,
 ) {
-    let title = if doc.truncated {
-        " Description [truncated] "
-    } else {
-        " Description "
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(pane_border_style(active));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let reflowed = doc.reflow(inner.width as usize);
-    if reflowed.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No description.").style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
-        return;
-    }
-
-    let height = inner.height as usize;
-    let max_top = reflowed.len().saturating_sub(height);
-    let top = scroll.top.min(max_top);
-    let end = (top + height).min(reflowed.len());
-
-    let visible: Vec<Line<'_>> = reflowed[top..end]
-        .iter()
-        .map(text_line_to_ratatui)
-        .collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+    let suffix = if doc.truncated { " [truncated]" } else { "" };
+    render_document_titled(
+        frame,
+        area,
+        doc,
+        scroll,
+        active_link,
+        "Description",
+        suffix,
+        pane_border_style(active),
+    );
 }
 
 fn render_submission_and_rubric_pane(
@@ -205,32 +205,38 @@ fn render_submission_and_rubric_pane(
     scroll: Scroll,
     active: bool,
 ) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Submission & Rubric ")
-        .border_style(pane_border_style(active));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let width = inner.width as usize;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    push_submission_section(&mut lines, view, width);
+    push_submission_section(&mut lines, view, inner_w);
     lines.push(Line::from(""));
 
     let assessments = match &view.submission {
         Ok(sub) => sub.rubric_assessment.as_slice(),
         Err(_) => &[],
     };
-    push_rubric_section(&mut lines, &view.detail, assessments, width);
+    push_rubric_section(&mut lines, &view.detail, assessments, inner_w);
 
-    let height = inner.height as usize;
-    let max_top = lines.len().saturating_sub(height);
+    let total = lines.len();
+    let max_top = total.saturating_sub(inner_h);
     let top = scroll.top.min(max_top);
-    let end = (top + height).min(lines.len());
+    let end = (top + inner_h).min(total);
+    let title = if total > inner_h && inner_h > 0 {
+        format!(" Submission & Rubric [{}-{} / {total}] ", top + 1, end)
+    } else {
+        " Submission & Rubric ".to_owned()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(pane_border_style(active));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     frame.render_widget(Paragraph::new(lines[top..end].to_vec()), inner);
 }

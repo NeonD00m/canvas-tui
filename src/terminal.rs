@@ -2,7 +2,7 @@ use std::io::{self, Stdout};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
@@ -40,14 +40,25 @@ pub fn cap_size(cols: u16, rows: u16) -> Rect {
 /// error return, and panic unwinding.
 pub struct TerminalGuard {
     terminal: TuiTerminal,
+    mouse_enabled: bool,
     restored: bool,
 }
 
 impl TerminalGuard {
+    #[allow(dead_code)]
     pub fn enter() -> anyhow::Result<Self> {
+        Self::enter_with_mouse(false)
+    }
+
+    pub fn enter_with_mouse(mouse_enabled: bool) -> anyhow::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+        let setup_res = if mouse_enabled {
+            execute!(stdout, EnterAlternateScreen, Hide, EnableMouseCapture)
+        } else {
+            execute!(stdout, EnterAlternateScreen, Hide)
+        };
+        if let Err(err) = setup_res {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
@@ -56,8 +67,7 @@ impl TerminalGuard {
             Ok(term) => term,
             Err(err) => {
                 let mut stdout = io::stdout();
-                let _ = execute!(stdout, Show, LeaveAlternateScreen);
-                let _ = disable_raw_mode();
+                restore_terminal(&mut stdout, mouse_enabled);
                 return Err(err.into());
             }
         };
@@ -65,6 +75,7 @@ impl TerminalGuard {
         let _ = terminal.resize(cap_size(cols, rows));
         Ok(Self {
             terminal,
+            mouse_enabled,
             restored: false,
         })
     }
@@ -89,7 +100,7 @@ impl TerminalGuard {
             return;
         }
         self.restored = true;
-        restore_terminal(self.terminal.backend_mut());
+        restore_terminal(self.terminal.backend_mut(), self.mouse_enabled);
     }
 }
 
@@ -99,9 +110,13 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn restore_terminal(stdout: &mut impl io::Write) {
+fn restore_terminal(stdout: &mut impl io::Write, mouse_enabled: bool) {
     let _ = disable_raw_mode();
-    let _ = execute!(stdout, Show, LeaveAlternateScreen);
+    if mouse_enabled {
+        let _ = execute!(stdout, DisableMouseCapture, Show, LeaveAlternateScreen);
+    } else {
+        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+    }
 }
 
 /// Synchronously drain up to `max_events` pending Crossterm events without blocking.

@@ -2,9 +2,12 @@ use std::borrow::Cow;
 use std::io::Cursor;
 
 use html2text::render::RichAnnotation;
+use reqwest::Url;
 
+use crate::api::client::encode_path_segment;
 use crate::limits;
-use crate::models::common::{ApiError, ApiErrorKind, ApiResult, bounded_sanitized};
+use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, bounded_sanitized};
+use crate::state::navigation::{PageRef, Route};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextStyle {
@@ -18,9 +21,41 @@ pub enum TextStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocLinkTarget {
+    CanvasFile { course: Id, file: Id },
+    CanvasAssignment { course: Id, assignment: Id },
+    CanvasPage { course: Id, page: PageRef },
+    CanvasAnnouncement { course: Id, topic: Id },
+    ExternalUrl(Box<str>),
+}
+
+impl DocLinkTarget {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            DocLinkTarget::CanvasFile { .. } => "Canvas file",
+            DocLinkTarget::CanvasAssignment { .. } => "Assignment",
+            DocLinkTarget::CanvasPage { .. } => "Page",
+            DocLinkTarget::CanvasAnnouncement { .. } => "Announcement",
+            DocLinkTarget::ExternalUrl(_) => "Web link",
+        }
+    }
+
+    pub fn is_canvas_file(&self) -> bool {
+        matches!(self, DocLinkTarget::CanvasFile { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub label: Box<str>,
+    pub target: DocLinkTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextSpan {
     pub style: TextStyle,
     pub text: Box<str>,
+    pub link_index: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -28,14 +63,17 @@ pub struct TextLine {
     pub spans: Vec<TextSpan>,
 }
 
+type StyledPart = (TextStyle, Option<u16>, String);
+
 impl TextLine {
-    fn from_parts(parts: Vec<(TextStyle, String)>) -> Self {
+    fn from_parts(parts: Vec<StyledPart>) -> Self {
         let mut spans = Vec::with_capacity(parts.len());
-        for (style, text) in parts {
+        for (style, link_index, text) in parts {
             if !text.is_empty() {
                 spans.push(TextSpan {
                     style,
                     text: text.into_boxed_str(),
+                    link_index,
                 });
             }
         }
@@ -47,6 +85,7 @@ impl TextLine {
 pub struct TextDocument {
     pub title: Box<str>,
     pub lines: Vec<TextLine>,
+    pub links: Vec<DocLink>,
     pub truncated: bool,
 }
 
@@ -58,6 +97,7 @@ impl TextDocument {
         Self {
             title: clean_title,
             lines: Vec::new(),
+            links: Vec::new(),
             truncated: false,
         }
     }
@@ -74,11 +114,20 @@ impl TextDocument {
     /// Enforces `limits::MAX_HTML_INPUT_BYTES` before parsing and
     /// `limits::MAX_PREPARED_TEXT_BYTES` while assembling output lines.
     pub fn from_html(html: &str) -> ApiResult<Self> {
-        Self::from_html_with_title("", html)
+        Self::from_html_with_title_and_base("", html, None)
     }
 
     /// Convert HTML into a canonical 100-column styled `TextDocument` with a title.
     pub fn from_html_with_title(title: impl Into<Box<str>>, html: &str) -> ApiResult<Self> {
+        Self::from_html_with_title_and_base(title, html, None)
+    }
+
+    /// Convert HTML with an optional Canvas origin for classifying internal file/route links.
+    pub fn from_html_with_title_and_base(
+        title: impl Into<Box<str>>,
+        html: &str,
+        base_origin: Option<&str>,
+    ) -> ApiResult<Self> {
         if html.len() > limits::MAX_HTML_INPUT_BYTES {
             return Err(ApiError::new(
                 ApiErrorKind::Limit,
@@ -93,9 +142,12 @@ impl TextDocument {
             return Ok(Self {
                 title: clean_title,
                 lines: Vec::new(),
+                links: Vec::new(),
                 truncated: false,
             });
         }
+
+        let parsed_base = base_origin.and_then(|s| Url::parse(s).ok());
 
         // Pre-strip ANSI escape sequences and non-whitespace controls from raw HTML
         // so escape sequences cannot be split by line wrapping inside html2text.
@@ -113,12 +165,13 @@ impl TextDocument {
         drop(sanitized_input);
 
         let mut lines = Vec::new();
+        let mut links: Vec<DocLink> = Vec::new();
         let mut used_bytes = 0usize;
         let mut prev_blank = true;
 
         for tagged_line in rendered {
             let mut is_code_line = false;
-            let mut parts: Vec<(TextStyle, String)> = Vec::new();
+            let mut parts: Vec<StyledPart> = Vec::new();
 
             for ts in tagged_line.tagged_strings() {
                 if ts
@@ -135,14 +188,22 @@ impl TextDocument {
                 if clean.is_empty() {
                     continue;
                 }
-                push_merged_part(&mut parts, style, &clean);
+                let link_index = extract_link_url(&ts.tag).and_then(|raw_url| {
+                    let trimmed = clean.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let target = classify_link(raw_url, parsed_base.as_ref())?;
+                    register_link(&mut links, target, trimmed)
+                });
+                push_merged_part(&mut parts, style, link_index, &clean);
             }
 
             if !is_code_line {
                 trim_trailing_ascii_spaces(&mut parts);
             }
 
-            let is_blank = parts.iter().all(|(_, text)| text.is_empty());
+            let is_blank = parts.iter().all(|(_, _, text)| text.is_empty());
             if is_blank {
                 if prev_blank {
                     continue;
@@ -166,7 +227,7 @@ impl TextDocument {
                 promote_line_to_heading(&mut parts);
             }
 
-            let line_bytes: usize = parts.iter().map(|(_, s)| s.len()).sum();
+            let line_bytes: usize = parts.iter().map(|(_, _, s)| s.len()).sum();
             let separator = usize::from(!lines.is_empty());
             used_bytes = used_bytes
                 .saturating_add(separator)
@@ -185,19 +246,30 @@ impl TextDocument {
             lines.pop();
         }
         lines.shrink_to_fit();
+        links.shrink_to_fit();
 
         Ok(Self {
             title: clean_title,
             lines,
+            links,
             truncated: false,
         })
     }
 
     /// Offload HTML conversion onto Tokio's bounded blocking pool and drop the
     /// raw HTML buffer immediately after conversion completes.
+    #[allow(dead_code)]
     pub async fn from_html_blocking(html: Box<str>) -> ApiResult<Self> {
+        Self::from_html_blocking_with_base(html, None).await
+    }
+
+    /// Offload HTML conversion with an optional Canvas origin for classifying internal links.
+    pub async fn from_html_blocking_with_base(
+        html: Box<str>,
+        base_origin: Option<Box<str>>,
+    ) -> ApiResult<Self> {
         tokio::task::spawn_blocking(move || {
-            let result = Self::from_html(&html);
+            let result = Self::from_html_with_title_and_base("", &html, base_origin.as_deref());
             drop(html);
             result
         })
@@ -233,6 +305,7 @@ impl TextDocument {
                     spans: vec![TextSpan {
                         style: TextStyle::Plain,
                         text: clean.into_boxed_str(),
+                        link_index: None,
                     }],
                 });
             }
@@ -246,13 +319,14 @@ impl TextDocument {
         Ok(Self {
             title: clean_title,
             lines,
+            links: Vec::new(),
             truncated: false,
         })
     }
 
     /// Reflow canonical lines to fit within `width` display columns without
-    /// mutating `self`, preserving span styles and merging adjacent spans of
-    /// identical style.
+    /// mutating `self`, preserving span styles, link indices, and merging
+    /// adjacent spans with identical `(style, link_index)`.
     pub fn reflow(&self, width: usize) -> Vec<TextLine> {
         if width == 0 {
             return Vec::new();
@@ -272,6 +346,185 @@ impl TextDocument {
             reflow_line(line, width, &mut out);
         }
         out
+    }
+
+    /// Return the first reflowed line index containing `link_idx` at `width`.
+    pub fn first_reflowed_line_for_link(&self, width: usize, link_idx: usize) -> Option<usize> {
+        let target = u16::try_from(link_idx).ok()?;
+        let reflowed = self.reflow(width);
+        reflowed
+            .iter()
+            .position(|line| line.spans.iter().any(|s| s.link_index == Some(target)))
+    }
+}
+
+/// Canonical browser URL for a document link target (strips `?verifier=` on Canvas files).
+pub fn link_canonical_url(target: &DocLinkTarget, base_origin: &str) -> Option<String> {
+    let base = base_origin.trim_end_matches('/');
+    match target {
+        DocLinkTarget::CanvasFile { course, file } => {
+            Some(format!("{base}/courses/{course}/files/{file}"))
+        }
+        DocLinkTarget::CanvasAssignment { course, assignment } => {
+            Some(format!("{base}/courses/{course}/assignments/{assignment}"))
+        }
+        DocLinkTarget::CanvasPage { course, page } => match page {
+            PageRef::Slug(slug) => Some(format!(
+                "{base}/courses/{course}/pages/{}",
+                encode_path_segment(slug)
+            )),
+            PageRef::Id(id) => Some(format!("{base}/courses/{course}/pages/page_id:{id}")),
+        },
+        DocLinkTarget::CanvasAnnouncement { course, topic } => {
+            Some(format!("{base}/courses/{course}/discussion_topics/{topic}"))
+        }
+        DocLinkTarget::ExternalUrl(url) => Some(url.as_ref().to_owned()),
+    }
+}
+
+/// Canonical browser URL for any in-app route (for `Shift+O`).
+pub fn route_canonical_url(route: &Route, base_origin: &str) -> String {
+    let base = base_origin.trim_end_matches('/');
+    match route {
+        Route::Dashboard => format!("{base}/"),
+        Route::Courses => format!("{base}/courses"),
+        Route::CourseHome { course } => format!("{base}/courses/{course}"),
+        Route::Modules { course } => format!("{base}/courses/{course}/modules"),
+        Route::Page { course, page } => match page {
+            PageRef::Slug(slug) => format!(
+                "{base}/courses/{course}/pages/{}",
+                encode_path_segment(slug)
+            ),
+            PageRef::Id(id) => format!("{base}/courses/{course}/pages/page_id:{id}"),
+        },
+        Route::Roster { course } => format!("{base}/courses/{course}/users"),
+        Route::Grades { course } => format!("{base}/courses/{course}/grades"),
+        Route::Files {
+            course,
+            folder: None,
+        } => format!("{base}/courses/{course}/files"),
+        Route::Files {
+            course,
+            folder: Some(folder),
+        } => format!("{base}/courses/{course}/files/folder/{folder}"),
+        Route::Assignment { course, assignment } => {
+            format!("{base}/courses/{course}/assignments/{assignment}")
+        }
+        Route::Announcement { course, topic } => {
+            format!("{base}/courses/{course}/discussion_topics/{topic}")
+        }
+    }
+}
+
+fn extract_link_url(annotations: &[RichAnnotation]) -> Option<&str> {
+    for ann in annotations {
+        if let RichAnnotation::Link(url) = ann {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn register_link(links: &mut Vec<DocLink>, target: DocLinkTarget, label: &str) -> Option<u16> {
+    if let Some(pos) = links.iter().position(|existing| existing.target == target) {
+        return u16::try_from(pos).ok();
+    }
+    if links.len() >= limits::MAX_DOC_LINKS {
+        return None;
+    }
+    let idx = u16::try_from(links.len()).ok()?;
+    let clean_label = bounded_sanitized(label, limits::MAX_TITLE_BYTES);
+    links.push(DocLink {
+        label: clean_label,
+        target,
+    });
+    Some(idx)
+}
+
+pub(crate) fn classify_link(raw_url: &str, base: Option<&Url>) -> Option<DocLinkTarget> {
+    let mut clean = String::new();
+    strip_controls_into(raw_url.trim(), &mut clean, false, false);
+    if clean.is_empty() || clean.starts_with('#') {
+        return None;
+    }
+
+    let url = if clean.starts_with('/') {
+        base.and_then(|b| b.join(&clean).ok())?
+    } else {
+        Url::parse(&clean).ok()?
+    };
+
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+
+    if let Some(b) = base
+        && url.scheme() == b.scheme()
+        && url.host() == b.host()
+        && url.port_or_known_default() == b.port_or_known_default()
+        && let Some(internal) = classify_canvas_path(url.path())
+    {
+        return Some(internal);
+    }
+
+    if url.as_str().len() > limits::MAX_URL_BYTES {
+        return None;
+    }
+    Some(DocLinkTarget::ExternalUrl(
+        url.as_str().to_owned().into_boxed_str(),
+    ))
+}
+
+fn classify_canvas_path(path: &str) -> Option<DocLinkTarget> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 4 || segs[0] != "courses" {
+        return None;
+    }
+    let course = Id(segs[1].parse::<u64>().ok()?);
+    match segs[2] {
+        "files" => {
+            let file = Id(segs[3].parse::<u64>().ok()?);
+            Some(DocLinkTarget::CanvasFile { course, file })
+        }
+        "assignments" => {
+            // Do not hijack /assignments/{id}/submissions/{uid} or /edit links.
+            if segs.len() > 4 && !segs[4].is_empty() {
+                return None;
+            }
+            let assignment = Id(segs[3].parse::<u64>().ok()?);
+            Some(DocLinkTarget::CanvasAssignment { course, assignment })
+        }
+        "pages" if segs.len() == 4 => {
+            let raw = segs[3];
+            if let Some(rest) = raw.strip_prefix("page_id:") {
+                let id = Id(rest.parse::<u64>().ok()?);
+                Some(DocLinkTarget::CanvasPage {
+                    course,
+                    page: PageRef::Id(id),
+                })
+            } else {
+                let slug = bounded_sanitized(raw, limits::MAX_SLUG_BYTES);
+                if slug.is_empty() {
+                    None
+                } else {
+                    Some(DocLinkTarget::CanvasPage {
+                        course,
+                        page: PageRef::Slug(slug),
+                    })
+                }
+            }
+        }
+        "discussion_topics" | "announcements" if segs.len() == 4 => {
+            let topic = Id(segs[3].parse::<u64>().ok()?);
+            Some(DocLinkTarget::CanvasAnnouncement { course, topic })
+        }
+        _ => None,
     }
 }
 
@@ -293,21 +546,27 @@ fn map_annotations(annotations: &[RichAnnotation]) -> TextStyle {
     style
 }
 
-fn push_merged_part(parts: &mut Vec<(TextStyle, String)>, style: TextStyle, text: &str) {
+fn push_merged_part(
+    parts: &mut Vec<StyledPart>,
+    style: TextStyle,
+    link_index: Option<u16>,
+    text: &str,
+) {
     if text.is_empty() {
         return;
     }
-    if let Some((last_style, last_text)) = parts.last_mut()
+    if let Some((last_style, last_link, last_text)) = parts.last_mut()
         && *last_style == style
+        && *last_link == link_index
     {
         last_text.push_str(text);
         return;
     }
-    parts.push((style, text.to_owned()));
+    parts.push((style, link_index, text.to_owned()));
 }
 
-fn trim_trailing_ascii_spaces(parts: &mut Vec<(TextStyle, String)>) {
-    while let Some((_, text)) = parts.last_mut() {
+fn trim_trailing_ascii_spaces(parts: &mut Vec<StyledPart>) {
+    while let Some((_, _, text)) = parts.last_mut() {
         let trimmed_len = text.trim_end_matches(' ').len();
         if trimmed_len == 0 {
             parts.pop();
@@ -319,9 +578,9 @@ fn trim_trailing_ascii_spaces(parts: &mut Vec<(TextStyle, String)>) {
 }
 
 /// Detect `html2text::RichDecorator`'s heading prefix (`# ` .. `###### `).
-fn is_heading_line(parts: &[(TextStyle, String)]) -> bool {
+fn is_heading_line(parts: &[StyledPart]) -> bool {
     let mut hash_count = 0usize;
-    for (_, text) in parts {
+    for (_, _, text) in parts {
         for ch in text.chars() {
             if ch == '#' && hash_count < 6 {
                 hash_count += 1;
@@ -333,13 +592,10 @@ fn is_heading_line(parts: &[(TextStyle, String)]) -> bool {
     false
 }
 
-fn promote_line_to_heading(parts: &mut Vec<(TextStyle, String)>) {
-    let mut merged = String::new();
-    for (_, text) in parts.drain(..) {
-        merged.push_str(&text);
-    }
-    if !merged.is_empty() {
-        parts.push((TextStyle::Heading, merged));
+fn promote_line_to_heading(parts: &mut [StyledPart]) {
+    // Preserve link_index on linked segments inside headings.
+    for (style, _, _) in parts.iter_mut() {
+        *style = TextStyle::Heading;
     }
 }
 
@@ -482,12 +738,12 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
 
     struct StyledToken {
         kind: TokenKind,
-        parts: Vec<(TextStyle, String)>,
+        parts: Vec<StyledPart>,
         width: usize,
     }
 
     // Group adjacent characters into whitespace and non-whitespace tokens while
-    // preserving each segment's TextStyle.
+    // preserving each segment's (TextStyle, link_index).
     let mut tokens: Vec<StyledToken> = Vec::new();
     for span in &line.spans {
         for ch in span.text.chars() {
@@ -499,7 +755,7 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
             let w = char_display_width(ch);
             match tokens.last_mut() {
                 Some(tok) if tok.kind == kind => {
-                    push_char_merged(&mut tok.parts, span.style, ch);
+                    push_char_merged(&mut tok.parts, span.style, span.link_index, ch);
                     tok.width += w;
                 }
                 _ => {
@@ -507,7 +763,7 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
                     s.push(ch);
                     tokens.push(StyledToken {
                         kind,
-                        parts: vec![(span.style, s)],
+                        parts: vec![(span.style, span.link_index, s)],
                         width: w,
                     });
                 }
@@ -515,9 +771,9 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
         }
     }
 
-    let mut cur_parts: Vec<(TextStyle, String)> = Vec::new();
+    let mut cur_parts: Vec<StyledPart> = Vec::new();
     let mut cur_width = 0usize;
-    let mut pending_ws: Vec<(TextStyle, String)> = Vec::new();
+    let mut pending_ws: Vec<StyledPart> = Vec::new();
     let mut pending_ws_width = 0usize;
     let mut at_line_start = true;
 
@@ -532,18 +788,18 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
                 if at_line_start {
                     // Preserve leading indentation up to width - 1 columns.
                     let indent_cap = width.saturating_sub(1);
-                    for (style, text) in parts {
+                    for (style, link_idx, text) in parts {
                         for ch in text.chars() {
                             let w = char_display_width(ch);
                             if cur_width + w <= indent_cap {
-                                push_char_merged(&mut cur_parts, style, ch);
+                                push_char_merged(&mut cur_parts, style, link_idx, ch);
                                 cur_width += w;
                             }
                         }
                     }
                 } else {
-                    for (style, text) in parts {
-                        push_merged_part(&mut pending_ws, style, &text);
+                    for (style, link_idx, text) in parts {
+                        push_merged_part(&mut pending_ws, style, link_idx, &text);
                     }
                     pending_ws_width += tok_w;
                 }
@@ -551,14 +807,14 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
             TokenKind::Word => {
                 at_line_start = false;
                 if cur_width + pending_ws_width + tok_w <= width {
-                    for (style, text) in pending_ws.drain(..) {
-                        push_merged_part(&mut cur_parts, style, &text);
+                    for (style, link_idx, text) in pending_ws.drain(..) {
+                        push_merged_part(&mut cur_parts, style, link_idx, &text);
                     }
                     cur_width += pending_ws_width;
                     pending_ws_width = 0;
 
-                    for (style, text) in parts {
-                        push_merged_part(&mut cur_parts, style, &text);
+                    for (style, link_idx, text) in parts {
+                        push_merged_part(&mut cur_parts, style, link_idx, &text);
                     }
                     cur_width += tok_w;
                     continue;
@@ -568,7 +824,7 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
                 pending_ws.clear();
                 pending_ws_width = 0;
 
-                if cur_width > 0 && !cur_parts.iter().all(|(_, s)| s.trim_end().is_empty()) {
+                if cur_width > 0 && !cur_parts.iter().all(|(_, _, s)| s.trim_end().is_empty()) {
                     trim_trailing_ascii_spaces(&mut cur_parts);
                     out.push(TextLine::from_parts(std::mem::take(&mut cur_parts)));
                     cur_width = 0;
@@ -579,20 +835,20 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
                 }
 
                 if tok_w <= width {
-                    for (style, text) in parts {
-                        push_merged_part(&mut cur_parts, style, &text);
+                    for (style, link_idx, text) in parts {
+                        push_merged_part(&mut cur_parts, style, link_idx, &text);
                     }
                     cur_width += tok_w;
                 } else {
-                    // Hard-wrap a single word wider than `width`, preserving styles.
-                    for (style, text) in parts {
+                    // Hard-wrap a single word wider than `width`, preserving styles and links.
+                    for (style, link_idx, text) in parts {
                         for ch in text.chars() {
                             let w = char_display_width(ch);
                             if cur_width > 0 && cur_width + w > width {
                                 out.push(TextLine::from_parts(std::mem::take(&mut cur_parts)));
                                 cur_width = 0;
                             }
-                            push_char_merged(&mut cur_parts, style, ch);
+                            push_char_merged(&mut cur_parts, style, link_idx, ch);
                             cur_width += w;
                         }
                     }
@@ -609,16 +865,22 @@ fn reflow_line(line: &TextLine, width: usize, out: &mut Vec<TextLine>) {
     }
 }
 
-fn push_char_merged(parts: &mut Vec<(TextStyle, String)>, style: TextStyle, ch: char) {
-    if let Some((last_style, last_text)) = parts.last_mut()
+fn push_char_merged(
+    parts: &mut Vec<StyledPart>,
+    style: TextStyle,
+    link_index: Option<u16>,
+    ch: char,
+) {
+    if let Some((last_style, last_link, last_text)) = parts.last_mut()
         && *last_style == style
+        && *last_link == link_index
     {
         last_text.push(ch);
         return;
     }
     let mut s = String::new();
     s.push(ch);
-    parts.push((style, s));
+    parts.push((style, link_index, s));
 }
 
 #[cfg(test)]
@@ -869,5 +1131,74 @@ mod tests {
             .map(|s| s.text.as_ref())
             .collect();
         assert_eq!(joined, "supercalifragilisticexpialidocious");
+    }
+
+    #[test]
+    fn classifies_canvas_and_external_links_and_strips_verifier() {
+        let html = r#"
+            <p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=secret&amp;wrap=1">Homework</a></p>
+            <p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=secret&amp;wrap=1"></a></p>
+            <p><a href="https://camino.instructure.com/courses/120885/assignments/1080844"><strong>Practicum 1</strong></a></p>
+            <p><a href="https://camino.instructure.com/courses/125607/pages/week-one">Week One</a></p>
+            <p><a href="https://camino.instructure.com/courses/125607/discussion_topics/42">Notice</a></p>
+            <p><a href="https://docs.google.com/spreadsheets/d/abc">Sheet</a></p>
+            <p><a href="javascript:alert(1)">Bad</a></p>
+        "#;
+        let doc = TextDocument::from_html_with_title_and_base(
+            "Links",
+            html,
+            Some("https://camino.instructure.com"),
+        )
+        .unwrap();
+        assert_eq!(doc.links.len(), 5);
+        assert_eq!(
+            doc.links[0].target,
+            DocLinkTarget::CanvasFile {
+                course: Id(125607),
+                file: Id(11925498),
+            }
+        );
+        assert_eq!(
+            link_canonical_url(&doc.links[0].target, "https://camino.instructure.com").as_deref(),
+            Some("https://camino.instructure.com/courses/125607/files/11925498")
+        );
+        assert_eq!(
+            doc.links[1].target,
+            DocLinkTarget::CanvasAssignment {
+                course: Id(120885),
+                assignment: Id(1080844),
+            }
+        );
+        assert_eq!(
+            doc.links[2].target,
+            DocLinkTarget::CanvasPage {
+                course: Id(125607),
+                page: PageRef::Slug("week-one".into()),
+            }
+        );
+        assert_eq!(
+            doc.links[3].target,
+            DocLinkTarget::CanvasAnnouncement {
+                course: Id(125607),
+                topic: Id(42),
+            }
+        );
+        assert_eq!(
+            doc.links[4].target,
+            DocLinkTarget::ExternalUrl("https://docs.google.com/spreadsheets/d/abc".into())
+        );
+
+        let wrapped_line = doc.first_reflowed_line_for_link(30, 1);
+        assert!(wrapped_line.is_some());
+        assert_eq!(
+            route_canonical_url(
+                &Route::Assignment {
+                    course: Id(120885),
+                    assignment: Id(1080844),
+                },
+                "https://camino.instructure.com"
+            ),
+            "https://camino.instructure.com/courses/120885/assignments/1080844"
+        );
     }
 }

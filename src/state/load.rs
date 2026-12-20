@@ -52,7 +52,12 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiRe
         Route::Page { course, page } => {
             let wiki = client.wiki_page(*course, page).await?;
             let html = wiki.body_html.unwrap_or_default();
-            let doc = TextDocument::from_html_blocking(html)
+            let origin = client
+                .base_url()
+                .origin()
+                .ascii_serialization()
+                .into_boxed_str();
+            let doc = TextDocument::from_html_blocking_with_base(html, Some(origin))
                 .await?
                 .with_title(wiki.title);
             Ok(LoadPayload {
@@ -64,7 +69,12 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiRe
         Route::Announcement { course, topic } => {
             let ann = client.announcement(*course, *topic).await?;
             let html = ann.message_html.unwrap_or_default();
-            let doc = TextDocument::from_html_blocking(html)
+            let origin = client
+                .base_url()
+                .origin()
+                .ascii_serialization()
+                .into_boxed_str();
+            let doc = TextDocument::from_html_blocking_with_base(html, Some(origin))
                 .await?
                 .with_title(ann.title);
             Ok(LoadPayload {
@@ -174,7 +184,12 @@ async fn load_course_home(
         Some(HomeKind::Wiki) => match client.front_page(course_id).await {
             Ok(wiki) => {
                 let html = wiki.body_html.unwrap_or_default();
-                let doc = TextDocument::from_html_blocking(html)
+                let origin = client
+                    .base_url()
+                    .origin()
+                    .ascii_serialization()
+                    .into_boxed_str();
+                let doc = TextDocument::from_html_blocking_with_base(html, Some(origin))
                     .await?
                     .with_title(wiki.title);
                 HomeBody::Wiki(doc)
@@ -195,7 +210,12 @@ async fn load_course_home(
                     .await?;
             }
             let html = course.syllabus_body.clone().unwrap_or_default();
-            let document = TextDocument::from_html_blocking(html)
+            let origin = client
+                .base_url()
+                .origin()
+                .ascii_serialization()
+                .into_boxed_str();
+            let document = TextDocument::from_html_blocking_with_base(html, Some(origin))
                 .await?
                 .with_title("Syllabus");
             let schedule = client.assignments(course_id, &entry.pages[1]).await;
@@ -229,7 +249,12 @@ async fn load_assignment(
 ) -> ApiResult<AssignmentView> {
     let detail = client.assignment(course, assignment).await?;
     let html = detail.description_html.clone().unwrap_or_default();
-    let description = TextDocument::from_html_blocking(html)
+    let origin = client
+        .base_url()
+        .origin()
+        .ascii_serialization()
+        .into_boxed_str();
+    let description = TextDocument::from_html_blocking_with_base(html, Some(origin))
         .await?
         .with_title(detail.name.clone());
     let submission = client.self_submission(course, assignment, self_id).await;

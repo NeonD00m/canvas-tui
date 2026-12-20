@@ -81,6 +81,26 @@ pub enum TransferState {
     Failed(ApiError),
 }
 
+/// Plain-value geometry of the active view's primary/secondary content panes.
+/// Stores zero widgets or references; used only for accurate line-scroll clamping
+/// and opt-in mouse wheel/click hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneMetrics {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl PaneMetrics {
+    pub fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x
+            && col < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub tabs: Vec<TabState>,
@@ -92,6 +112,8 @@ pub struct AppState {
     pub transfer: TransferState,
     pub editor: Option<ScoreEditor>,
     pub status: Option<Box<str>>,
+    pub base_origin: Box<str>,
+    pub pane_metrics: [PaneMetrics; 2],
     pub quit: bool,
 }
 
@@ -109,6 +131,8 @@ impl AppState {
             transfer: TransferState::Idle,
             editor: None,
             status: None,
+            base_origin: crate::config::DEFAULT_BASE_URL.into(),
+            pane_metrics: [PaneMetrics::default(); 2],
             quit: false,
         }
     }

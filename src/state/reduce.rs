@@ -5,6 +5,9 @@ use crate::models::common::{ApiErrorKind, PageCursor};
 use crate::models::content::{ModuleItemKind, ModuleView};
 use crate::models::course::FeedTarget;
 use crate::models::dashboard::TimelineTarget;
+use crate::models::document::{
+    DocLinkTarget, TextDocument, link_canonical_url, route_canonical_url,
+};
 use crate::state::navigation::{
     CourseScope, DashboardLane, HomeKind, NavEntry, PageAt, PageRef, Pane, Route, TabId, TabState,
 };
@@ -32,6 +35,10 @@ pub enum Action {
     NextPage,
     SmallerPageRetry,
     Activate,
+    CycleLink(isize),
+    OpenLink(usize),
+    OpenSelectedLinkInBrowser,
+    OpenCurrentRouteInBrowser,
     DownloadSelected,
     CancelTransfer,
     ToggleGradeMode,
@@ -43,6 +50,7 @@ pub enum Action {
     EditorIgnore,
     MoveSelection(isize),
     PageSelection(isize),
+    ScrollPane { pane: Pane, delta: isize },
     Reload,
     Quit,
 }
@@ -175,6 +183,20 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
         Action::NextPage => step_page(app, true),
         Action::SmallerPageRetry => retry_smaller_page(app),
         Action::Activate => activate_selected(app, today),
+        Action::CycleLink(delta) => {
+            cycle_link(app, delta);
+            AppEffect::None
+        }
+        Action::OpenLink(idx) => activate_doc_link(app, idx, TransferIntent::Open, today),
+        Action::OpenSelectedLinkInBrowser => open_selected_link_in_browser(app),
+        Action::OpenCurrentRouteInBrowser => {
+            let Some(tab) = app.active_tab() else {
+                return AppEffect::None;
+            };
+            let url = route_canonical_url(&tab.current.route, &app.base_origin);
+            app.set_status("Opening current view in default browser…");
+            AppEffect::OpenUrl(url.into_boxed_str())
+        }
         Action::DownloadSelected => download_selected(app, TransferIntent::Save),
         Action::CancelTransfer => {
             if matches!(app.transfer, TransferState::Running { .. }) {
@@ -307,11 +329,23 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
         }
         Action::EditorIgnore => AppEffect::None,
         Action::MoveSelection(delta) => {
-            move_selection(app, delta);
+            let pane = app
+                .active_tab()
+                .map(|t| t.current.pane)
+                .unwrap_or(Pane::Primary);
+            move_in_pane(app, pane, delta, false);
             AppEffect::None
         }
         Action::PageSelection(delta) => {
-            move_selection(app, delta * 10);
+            let pane = app
+                .active_tab()
+                .map(|t| t.current.pane)
+                .unwrap_or(Pane::Primary);
+            move_in_pane(app, pane, delta, true);
+            AppEffect::None
+        }
+        Action::ScrollPane { pane, delta } => {
+            move_in_pane(app, pane, delta, false);
             AppEffect::None
         }
         Action::Reload => {
@@ -332,6 +366,7 @@ pub fn install_load_reply(app: &mut AppState, reply: LoadReply) -> bool {
 
     match reply.result {
         Ok(mut payload) => {
+            let metrics = app.pane_metrics;
             if let Some(tab) = app.active_tab_mut() {
                 if let Some(resolved) = payload.resolved_home {
                     tab.current.resolved_home = Some(resolved);
@@ -342,7 +377,16 @@ pub fn install_load_reply(app: &mut AppState, reply: LoadReply) -> bool {
                 if let ViewData::Grades(gv) = payload.view.as_mut() {
                     crate::state::grades::rebuild_reports(&tab.what_if, gv);
                 }
-                clamp_scroll_for_view(tab, &payload.view);
+                if let Some(doc) = active_document(&payload.view, tab.current.pane) {
+                    if doc.links.is_empty() {
+                        tab.current.link_idx = 0;
+                    } else if tab.current.link_idx >= doc.links.len() {
+                        tab.current.link_idx = doc.links.len() - 1;
+                    }
+                } else {
+                    tab.current.link_idx = 0;
+                }
+                clamp_scroll_for_view(tab, &payload.view, metrics);
             }
             app.screen = Screen::Ready {
                 ticket: reply.ticket,
@@ -375,10 +419,99 @@ fn has_secondary_pane(screen: &Screen) -> bool {
     }
 }
 
-fn clamp_scroll_for_view(tab: &mut TabState, view: &ViewData) {
-    let (primary_len, secondary_len) = view_row_counts(view);
-    tab.current.scroll[0].clamp(primary_len, 24);
-    tab.current.scroll[1].clamp(secondary_len, 24);
+fn clamp_scroll_for_view(
+    tab: &mut TabState,
+    view: &ViewData,
+    metrics: [crate::state::PaneMetrics; 2],
+) {
+    let (primary_len, secondary_len) = view_row_counts_with_metrics(view, metrics);
+    if is_line_scroll_pane(view, Pane::Primary) {
+        let vh = pane_viewport_rows(metrics[0], false);
+        tab.current.scroll[0].clamp_top(primary_len, vh);
+    } else {
+        tab.current.scroll[0].clamp(primary_len, 24);
+    }
+    if is_line_scroll_pane(view, Pane::Secondary) {
+        let vh = pane_viewport_rows(metrics[1], false);
+        tab.current.scroll[1].clamp_top(secondary_len, vh);
+    } else {
+        tab.current.scroll[1].clamp(secondary_len, 24);
+    }
+}
+
+pub fn active_document(view: &ViewData, pane: Pane) -> Option<&TextDocument> {
+    match view {
+        ViewData::Page(doc) | ViewData::Announcement(doc) if pane == Pane::Primary => Some(doc),
+        ViewData::CourseHome {
+            body: HomeBody::Wiki(doc),
+            ..
+        } if pane == Pane::Primary => Some(doc),
+        ViewData::CourseHome {
+            body: HomeBody::Syllabus(syl),
+            ..
+        } if pane == Pane::Primary => Some(&syl.document),
+        ViewData::Assignment(v) if pane == Pane::Primary => Some(&v.description),
+        _ => None,
+    }
+}
+
+fn is_line_scroll_pane(view: &ViewData, pane: Pane) -> bool {
+    match view {
+        ViewData::Page(_) | ViewData::Announcement(_) => pane == Pane::Primary,
+        ViewData::CourseHome {
+            body: HomeBody::Wiki(_) | HomeBody::Syllabus(_),
+            ..
+        } => pane == Pane::Primary,
+        ViewData::Assignment(_) => true,
+        _ => false,
+    }
+}
+
+fn pane_viewport_rows(m: crate::state::PaneMetrics, has_link_bar: bool) -> usize {
+    if m.height == 0 {
+        return 12;
+    }
+    let h = usize::from(m.height);
+    if has_link_bar && h > 1 { h - 1 } else { h }
+}
+
+fn pane_doc_width(m: crate::state::PaneMetrics) -> usize {
+    if m.width > 0 {
+        usize::from(m.width)
+    } else {
+        limits::CANONICAL_DOC_WIDTH
+    }
+}
+
+fn view_row_counts_with_metrics(
+    view: &ViewData,
+    metrics: [crate::state::PaneMetrics; 2],
+) -> (usize, usize) {
+    match view {
+        ViewData::Page(doc) | ViewData::Announcement(doc) => {
+            (doc.reflow(pane_doc_width(metrics[0])).len(), 0)
+        }
+        ViewData::Assignment(v) => {
+            let desc_lines = v.description.reflow(pane_doc_width(metrics[0])).len();
+            let detail_width = pane_doc_width(metrics[1]);
+            let detail_lines =
+                crate::ui::assignment::submission_and_rubric_line_count(v, detail_width);
+            (desc_lines, detail_lines)
+        }
+        ViewData::CourseHome {
+            body: HomeBody::Wiki(doc),
+            ..
+        } => (doc.reflow(pane_doc_width(metrics[0])).len(), 0),
+        ViewData::CourseHome {
+            body: HomeBody::Syllabus(syl),
+            ..
+        } => {
+            let doc_lines = syl.document.reflow(pane_doc_width(metrics[0])).len();
+            let s_len = syl.schedule.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+            (doc_lines, s_len)
+        }
+        _ => view_row_counts(view),
+    }
 }
 
 pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
@@ -644,7 +777,28 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
                         }
                     })
                     .unwrap_or(ActivateOutcome::None),
+                ViewData::Page(_) | ViewData::Announcement(_) => {
+                    let link_idx = tab.current.link_idx;
+                    active_document(view, Pane::Primary)
+                        .and_then(|d| d.links.get(link_idx))
+                        .map(|l| target_to_activate(&l.target, TransferIntent::Open))
+                        .unwrap_or(ActivateOutcome::None)
+                }
+                ViewData::Assignment(_) if pane == Pane::Primary => {
+                    let link_idx = tab.current.link_idx;
+                    active_document(view, Pane::Primary)
+                        .and_then(|d| d.links.get(link_idx))
+                        .map(|l| target_to_activate(&l.target, TransferIntent::Open))
+                        .unwrap_or(ActivateOutcome::None)
+                }
                 ViewData::CourseHome { course, body } => match body {
+                    HomeBody::Wiki(_) | HomeBody::Syllabus(_) if pane == Pane::Primary => {
+                        let link_idx = tab.current.link_idx;
+                        active_document(view, Pane::Primary)
+                            .and_then(|d| d.links.get(link_idx))
+                            .map(|l| target_to_activate(&l.target, TransferIntent::Open))
+                            .unwrap_or(ActivateOutcome::None)
+                    }
                     HomeBody::Feed(page) => page
                         .rows
                         .get(selected)
@@ -779,7 +933,12 @@ fn download_selected(app: &mut AppState, intent: TransferIntent) -> AppEffect {
                     .and_then(|p| p.rows.get(selected))
                     .filter(|i| i.kind == ModuleItemKind::File)
                     .and_then(|i| i.content_id.map(|id| (course, id))),
-                _ => None,
+                _ => active_document(view, pane)
+                    .and_then(|d| d.links.get(tab.current.link_idx))
+                    .and_then(|l| match l.target {
+                        DocLinkTarget::CanvasFile { course, file } => Some((course, file)),
+                        _ => None,
+                    }),
             }
         }
         _ => None,
@@ -854,31 +1013,207 @@ fn resolve_module_activate(
     }
 }
 
-fn move_selection(app: &mut AppState, delta: isize) {
-    let len = match &app.screen {
+fn target_to_activate(target: &DocLinkTarget, file_intent: TransferIntent) -> ActivateOutcome {
+    match target {
+        DocLinkTarget::CanvasFile { course, file } => ActivateOutcome::Download {
+            course: *course,
+            file: *file,
+            intent: file_intent,
+        },
+        DocLinkTarget::CanvasAssignment { course, assignment } => {
+            ActivateOutcome::Navigate(Route::Assignment {
+                course: *course,
+                assignment: *assignment,
+            })
+        }
+        DocLinkTarget::CanvasPage { course, page } => ActivateOutcome::Navigate(Route::Page {
+            course: *course,
+            page: page.clone(),
+        }),
+        DocLinkTarget::CanvasAnnouncement { course, topic } => {
+            ActivateOutcome::Navigate(Route::Announcement {
+                course: *course,
+                topic: *topic,
+            })
+        }
+        DocLinkTarget::ExternalUrl(url) => ActivateOutcome::OpenUrl(url.clone()),
+    }
+}
+
+fn activate_doc_link(
+    app: &mut AppState,
+    link_idx: usize,
+    file_intent: TransferIntent,
+    today: NaiveDate,
+) -> AppEffect {
+    let outcome = match &app.screen {
+        Screen::Ready { view, .. } => {
+            let Some(tab) = app.active_tab() else {
+                return AppEffect::None;
+            };
+            let pane = tab.current.pane;
+            active_document(view, pane)
+                .and_then(|doc| doc.links.get(link_idx))
+                .map(|l| target_to_activate(&l.target, file_intent))
+                .unwrap_or(ActivateOutcome::None)
+        }
+        _ => ActivateOutcome::None,
+    };
+    if let Some(tab) = app.active_tab_mut() {
+        tab.current.link_idx = link_idx;
+    }
+    match outcome {
+        ActivateOutcome::None => AppEffect::None,
+        ActivateOutcome::Blocked(msg) => {
+            app.set_status(msg);
+            AppEffect::None
+        }
+        ActivateOutcome::Navigate(route) => reduce(app, Action::Navigate(route), today),
+        ActivateOutcome::Download {
+            course,
+            file,
+            intent,
+        } => {
+            if matches!(app.transfer, TransferState::Running { .. }) {
+                app.set_status("A download is already running (Ctrl+X to cancel)");
+                return AppEffect::None;
+            }
+            AppEffect::StartDownload {
+                course,
+                file,
+                intent,
+            }
+        }
+        ActivateOutcome::OpenUrl(url) => {
+            app.set_status("Opening link in default browser…");
+            AppEffect::OpenUrl(url)
+        }
+        _ => AppEffect::None,
+    }
+}
+
+fn open_selected_link_in_browser(app: &mut AppState) -> AppEffect {
+    let url = match &app.screen {
+        Screen::Ready { view, .. } => {
+            let Some(tab) = app.active_tab() else {
+                return AppEffect::None;
+            };
+            active_document(view, tab.current.pane)
+                .and_then(|doc| doc.links.get(tab.current.link_idx))
+                .and_then(|link| link_canonical_url(&link.target, &app.base_origin))
+        }
+        _ => None,
+    };
+    match url {
+        Some(u) => {
+            app.set_status("Opening link in default browser…");
+            AppEffect::OpenUrl(u.into_boxed_str())
+        }
+        None => {
+            app.set_status("No link selected in this pane");
+            AppEffect::None
+        }
+    }
+}
+
+fn cycle_link(app: &mut AppState, delta: isize) {
+    let info = match &app.screen {
         Screen::Ready { view, .. } => {
             let Some(tab) = app.active_tab() else {
                 return;
             };
-            let (p, s) = view_row_counts(view);
-            if tab.current.pane == Pane::Primary {
-                p
-            } else {
-                s
-            }
+            let pane = tab.current.pane;
+            let doc = active_document(view, pane);
+            doc.map(|d| (pane, d.links.len(), tab.current.link_idx))
+        }
+        _ => None,
+    };
+    let Some((pane, len, cur)) = info else {
+        return;
+    };
+    if len == 0 {
+        app.set_status("No links in this document");
+        return;
+    }
+    let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
+    let metrics = app.pane_metrics[pane.index()];
+    let (label, kind, target_line, total_lines) = match &app.screen {
+        Screen::Ready { view, .. } => {
+            let Some(doc) = active_document(view, pane) else {
+                return;
+            };
+            let width = pane_doc_width(metrics);
+            let reflowed_len = doc.reflow(width).len();
+            let line = doc.first_reflowed_line_for_link(width, next);
+            let link = &doc.links[next];
+            (
+                link.label.clone(),
+                link.target.kind_label(),
+                line,
+                reflowed_len,
+            )
         }
         _ => return,
     };
     let Some(idx) = app.active_tab_index() else {
         return;
     };
-    let scroll = app.tabs[idx].current.active_scroll_mut();
-    if delta >= 0 {
-        scroll.selected = scroll.selected.saturating_add(delta as usize);
-    } else {
-        scroll.selected = scroll.selected.saturating_sub(delta.unsigned_abs());
+    app.tabs[idx].current.link_idx = next;
+    let vh = pane_viewport_rows(metrics, true);
+    if let Some(line) = target_line {
+        let scroll = &mut app.tabs[idx].current.scroll[pane.index()];
+        if line < scroll.top {
+            scroll.top = line;
+        } else if line >= scroll.top.saturating_add(vh) {
+            scroll.top = line.saturating_add(1).saturating_sub(vh);
+        }
+        scroll.clamp_top(total_lines, vh);
     }
-    scroll.clamp(len, 24);
+    app.set_status(format!("Link [{}/{}]: {label} ({kind})", next + 1, len));
+}
+
+fn move_in_pane(app: &mut AppState, pane: Pane, delta: isize, is_page: bool) {
+    let metrics = app.pane_metrics[pane.index()];
+    let (line_mode, len, has_link_bar) = match &app.screen {
+        Screen::Ready { view, .. } => {
+            let (p, s) = view_row_counts_with_metrics(view, app.pane_metrics);
+            let count = if pane == Pane::Primary { p } else { s };
+            let line_mode = is_line_scroll_pane(view, pane);
+            let has_link_bar = active_document(view, pane).is_some_and(|d| !d.links.is_empty());
+            (line_mode, count, has_link_bar)
+        }
+        _ => return,
+    };
+    let Some(idx) = app.active_tab_index() else {
+        return;
+    };
+    let scroll = &mut app.tabs[idx].current.scroll[pane.index()];
+    if line_mode {
+        let vh = pane_viewport_rows(metrics, has_link_bar);
+        let step = if is_page {
+            delta.saturating_mul(vh.saturating_sub(1).max(1) as isize)
+        } else {
+            delta
+        };
+        if step >= 0 {
+            scroll.top = scroll.top.saturating_add(step as usize);
+        } else {
+            scroll.top = scroll.top.saturating_sub(step.unsigned_abs());
+        }
+        scroll.clamp_top(len, vh);
+    } else {
+        let step = if is_page {
+            delta.saturating_mul(10)
+        } else {
+            delta
+        };
+        if step >= 0 {
+            scroll.selected = scroll.selected.saturating_add(step as usize);
+        } else {
+            scroll.selected = scroll.selected.saturating_sub(step.unsigned_abs());
+        }
+        scroll.clamp(len, 24);
+    }
 }
 
 fn open_dashboard_tab(app: &mut AppState, today: NaiveDate) -> AppEffect {
@@ -962,4 +1297,141 @@ pub(crate) fn request_current_load(app: &mut AppState) -> AppEffect {
         entry,
         self_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::common::Id;
+    use crate::models::document::TextDocument;
+    use crate::state::PaneMetrics;
+
+    fn ready_doc_app(doc: TextDocument, route: Route, metrics: PaneMetrics) -> AppState {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let mut app = AppState::new(day);
+        app.tabs[0].current = NavEntry::new(route, day);
+        app.pane_metrics = [metrics, PaneMetrics::default()];
+        let ticket = app.next_ticket();
+        app.screen = Screen::Ready {
+            ticket,
+            view: Box::new(ViewData::Page(doc)),
+        };
+        app
+    }
+
+    #[test]
+    fn line_scroll_moves_top_immediately_and_clamps_to_pane_height() {
+        let text = (1..=20)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = TextDocument::from_plain_text("Long", &text).unwrap();
+        let mut app = ready_doc_app(
+            doc,
+            Route::Page {
+                course: Id(1),
+                page: PageRef::Slug("long".into()),
+            },
+            PaneMetrics {
+                x: 1,
+                y: 4,
+                width: 60,
+                height: 6,
+            },
+        );
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        reduce(&mut app, Action::MoveSelection(1), day);
+        assert_eq!(app.tabs[0].current.scroll[0].top, 1);
+        reduce(&mut app, Action::MoveSelection(1), day);
+        assert_eq!(app.tabs[0].current.scroll[0].top, 2);
+
+        reduce(&mut app, Action::MoveSelection(100), day);
+        assert_eq!(app.tabs[0].current.scroll[0].top, 14);
+        reduce(&mut app, Action::PageSelection(-1), day);
+        assert_eq!(app.tabs[0].current.scroll[0].top, 9);
+    }
+
+    #[test]
+    fn cycle_link_autoscrolls_and_hybrid_actions_route_correctly() {
+        let mut html = String::new();
+        for i in 1..=14 {
+            html.push_str(&format!("<p>Paragraph {i}</p>"));
+        }
+        html.push_str(
+            r#"<p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=tok&amp;wrap=1">Homework</a></p>"#,
+        );
+        html.push_str(r#"<p><a href="https://docs.google.com/spreadsheets/d/abc">Sheet</a></p>"#);
+        let doc = TextDocument::from_html_with_title_and_base(
+            "HW",
+            &html,
+            Some("https://camino.instructure.com"),
+        )
+        .unwrap();
+        let mut app = ready_doc_app(
+            doc,
+            Route::Page {
+                course: Id(125607),
+                page: PageRef::Slug("hw".into()),
+            },
+            PaneMetrics {
+                x: 1,
+                y: 4,
+                width: 60,
+                height: 7,
+            },
+        );
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        // Enter on CanvasFile downloads and opens natively.
+        match reduce(&mut app, Action::Activate, day) {
+            AppEffect::StartDownload {
+                course,
+                file,
+                intent,
+            } => {
+                assert_eq!(course, Id(125607));
+                assert_eq!(file, Id(11925498));
+                assert_eq!(intent, TransferIntent::Open);
+            }
+            other => panic!("expected StartDownload(Open), got {other:?}"),
+        }
+
+        // `d` saves only.
+        match reduce(&mut app, Action::DownloadSelected, day) {
+            AppEffect::StartDownload { intent, .. } => assert_eq!(intent, TransferIntent::Save),
+            other => panic!("expected StartDownload(Save), got {other:?}"),
+        }
+
+        // `o` opens clean canonical Canvas file URL without `?verifier=`.
+        match reduce(&mut app, Action::OpenSelectedLinkInBrowser, day) {
+            AppEffect::OpenUrl(url) => assert_eq!(
+                url.as_ref(),
+                "https://camino.instructure.com/courses/125607/files/11925498"
+            ),
+            other => panic!("expected OpenUrl, got {other:?}"),
+        }
+
+        // `n` cycles to Sheet and auto-scrolls it into view.
+        reduce(&mut app, Action::CycleLink(1), day);
+        assert_eq!(app.tabs[0].current.link_idx, 1);
+        assert!(app.tabs[0].current.scroll[0].top > 0);
+        match reduce(&mut app, Action::Activate, day) {
+            AppEffect::OpenUrl(url) => {
+                assert_eq!(url.as_ref(), "https://docs.google.com/spreadsheets/d/abc")
+            }
+            other => panic!("expected external OpenUrl, got {other:?}"),
+        }
+
+        // `Shift+O` opens current app route in browser.
+        match reduce(&mut app, Action::OpenCurrentRouteInBrowser, day) {
+            AppEffect::OpenUrl(url) => {
+                assert_eq!(
+                    url.as_ref(),
+                    "https://camino.instructure.com/courses/125607/pages/hw"
+                )
+            }
+            other => panic!("expected route OpenUrl, got {other:?}"),
+        }
+    }
 }
