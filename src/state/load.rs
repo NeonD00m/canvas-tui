@@ -31,7 +31,9 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiRe
             })
         }
         Route::Courses => {
-            let page = client.courses(&entry.pages[0]).await?;
+            let page = client
+                .courses_scoped(entry.course_scope, &entry.pages[0], Utc::now())
+                .await?;
             Ok(LoadPayload {
                 resolved_home: None,
                 reset_positions: false,

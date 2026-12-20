@@ -6,7 +6,7 @@ use crate::models::content::{ModuleItemKind, ModuleView};
 use crate::models::course::FeedTarget;
 use crate::models::dashboard::TimelineTarget;
 use crate::state::navigation::{
-    DashboardLane, HomeKind, NavEntry, PageAt, PageRef, Pane, Route, TabId, TabState,
+    CourseScope, DashboardLane, HomeKind, NavEntry, PageAt, PageRef, Pane, Route, TabId, TabState,
 };
 use crate::state::{
     AppEffect, AppState, HomeBody, LoadReply, LoadRequest, Screen, Session, TransferIntent,
@@ -24,6 +24,7 @@ pub enum Action {
     Forward,
     Navigate(Route),
     NavigateCourseHomeOverride(HomeKind),
+    SetCourseScope(CourseScope),
     SetDashboardLane(DashboardLane),
     ShiftPastWindow(i32),
     SwapPane,
@@ -100,6 +101,22 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
             let mut entry = NavEntry::new(Route::CourseHome { course }, today);
             entry.home_override = Some(kind);
             app.tabs[idx].push_entry(entry);
+            app.clear_status();
+            request_current_load(app)
+        }
+        Action::SetCourseScope(scope) => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            if app.tabs[idx].current.route != Route::Courses {
+                return AppEffect::None;
+            }
+            let entry = &mut app.tabs[idx].current;
+            if entry.course_scope == scope {
+                return AppEffect::None;
+            }
+            entry.course_scope = scope;
+            entry.reset_positions();
             app.clear_status();
             request_current_load(app)
         }
@@ -534,6 +551,7 @@ fn retry_smaller_page(app: &mut AppState) -> AppEffect {
 
 enum ActivateOutcome {
     None,
+    Blocked(&'static str),
     Navigate(Route),
     ToggleModule(crate::models::common::Id),
     OpenScoreEditor(crate::models::common::Id, crate::models::common::Id),
@@ -558,7 +576,19 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
                 ViewData::Courses(page) => page
                     .rows
                     .get(selected)
-                    .map(|row| ActivateOutcome::Navigate(Route::CourseHome { course: row.id }))
+                    .map(|row| {
+                        if row.unpublished {
+                            ActivateOutcome::Blocked(
+                                "This course has not been published by the instructor yet.",
+                            )
+                        } else if row.access_restricted_by_date {
+                            ActivateOutcome::Blocked(
+                                "This past course is restricted by date and cannot be opened.",
+                            )
+                        } else {
+                            ActivateOutcome::Navigate(Route::CourseHome { course: row.id })
+                        }
+                    })
                     .unwrap_or(ActivateOutcome::None),
                 ViewData::Dashboard(v) => v
                     .page
@@ -667,6 +697,10 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
 
     match outcome {
         ActivateOutcome::None => AppEffect::None,
+        ActivateOutcome::Blocked(msg) => {
+            app.set_status(msg);
+            AppEffect::None
+        }
         ActivateOutcome::Navigate(route) => reduce(app, Action::Navigate(route), today),
         ActivateOutcome::ToggleModule(mod_id) => {
             let Some(idx) = app.active_tab_index() else {

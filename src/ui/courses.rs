@@ -1,11 +1,13 @@
+use chrono::{Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use crate::models::common::Page;
 use crate::models::course::CourseRow;
-use crate::state::navigation::{NavEntry, Pane, Scroll};
+use crate::state::navigation::{CourseScope, NavEntry, Pane, Scroll};
 
 /// Render the Courses list view using only temporary widgets for visible rows.
 pub fn render(frame: &mut Frame<'_>, area: Rect, page: &Page<CourseRow>, entry: &NavEntry) {
@@ -26,43 +28,161 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, page: &Page<CourseRow>, entry: 
         return;
     }
 
+    let show_notice = entry.course_scope != CourseScope::Present && inner.height >= 4;
+    let notice_height = u16::from(show_notice);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(0),    // Visible rows or empty state
-            Constraint::Length(1), // Pagination footer
+            Constraint::Length(1),             // Present / Future / Past tabs
+            Constraint::Length(notice_height), // Scope notice for Future / Past
+            Constraint::Min(0),                // Visible rows or empty state
+            Constraint::Length(1),             // Pagination footer
         ])
         .split(inner);
 
+    render_scope_tabs(frame, chunks[0], entry.course_scope);
+
+    if show_notice {
+        let notice = match entry.course_scope {
+            CourseScope::Present => "",
+            CourseScope::Future => {
+                "Future enrollments: published courses open read-only until start date; unpublished courses cannot be opened."
+            }
+            CourseScope::Past => {
+                "Past enrollments: ended courses (date-restricted courses cannot be opened)."
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(notice).style(Style::default().fg(Color::Yellow)),
+            chunks[1],
+        );
+    }
+
     let scroll = entry.scroll[Pane::Primary.index()];
     if page.rows.is_empty() {
+        let empty_msg = match entry.course_scope {
+            CourseScope::Present => "No active courses found.",
+            CourseScope::Future => "No future enrollments found.",
+            CourseScope::Past => "No past enrollments found.",
+        };
         frame.render_widget(
-            Paragraph::new("No active courses found.").style(Style::default().fg(Color::DarkGray)),
-            chunks[0],
+            Paragraph::new(empty_msg).style(Style::default().fg(Color::DarkGray)),
+            chunks[2],
         );
     } else {
-        render_table(frame, chunks[0], &page.rows, scroll);
+        render_table(frame, chunks[2], &page.rows, entry.course_scope, scroll);
     }
 
     let page_at = &entry.pages[Pane::Primary.index()];
-    let footer = pagination_line(
-        page_at.ordinal,
-        page.rows.len(),
-        page.prev.is_some(),
-        page.next.is_some(),
-    );
+    let footer = if entry.course_scope == CourseScope::Present {
+        pagination_line(
+            page_at.ordinal,
+            page.rows.len(),
+            page.prev.is_some(),
+            page.next.is_some(),
+        )
+    } else {
+        let selected_hint = page
+            .rows
+            .get(scroll.selected)
+            .and_then(selected_course_hint);
+        let base = format!(
+            "{} ({} courses)",
+            entry.course_scope.label(),
+            page.rows.len()
+        );
+        match selected_hint {
+            Some(hint) => format!("{base} | {hint}"),
+            None => base,
+        }
+    };
     frame.render_widget(
         Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
-        chunks[1],
+        chunks[3],
     );
 }
 
-fn render_table(frame: &mut Frame<'_>, area: Rect, rows: &[CourseRow], scroll: Scroll) {
+fn render_scope_tabs(frame: &mut Frame<'_>, area: Rect, active: CourseScope) {
+    let items = [
+        (CourseScope::Present, "[p] Present"),
+        (CourseScope::Future, "[f] Future"),
+        (CourseScope::Past, "[x] Past"),
+    ];
+    let mut spans = Vec::with_capacity(items.len() * 2);
+    for (i, (scope, label)) in items.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if *scope == active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn selected_course_hint(course: &CourseRow) -> Option<String> {
+    if course.unpublished {
+        return Some("Not yet published by instructor".to_owned());
+    }
+    if course.access_restricted_by_date {
+        return Some("Access restricted by date".to_owned());
+    }
+    if let Some(start) = course.start_at
+        && start > Utc::now()
+    {
+        let local = start.with_timezone(&Local);
+        return Some(format!(
+            "Hasn't started yet — opens {}",
+            local.format("%b %-d, %Y at %-I:%M %p %Z")
+        ));
+    }
+    None
+}
+
+fn status_badge(
+    course: &CourseRow,
+    scope: CourseScope,
+    now: chrono::DateTime<Utc>,
+) -> (&'static str, Style) {
+    if course.unpublished {
+        ("[UNPUB]", Style::default().fg(Color::DarkGray))
+    } else if course.access_restricted_by_date {
+        ("[RESTRICTED]", Style::default().fg(Color::DarkGray))
+    } else if course.start_at.is_some_and(|s| s > now) {
+        (
+            "[UPCOMING]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if scope == CourseScope::Past || course.end_at.is_some_and(|e| e < now) {
+        ("[ENDED]", Style::default().fg(Color::DarkGray))
+    } else {
+        ("", Style::default())
+    }
+}
+
+fn render_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: &[CourseRow],
+    scope: CourseScope,
+    scroll: Scroll,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
+    let now = Utc::now();
     let show_header = area.height >= 2;
+    let show_term = area.width >= 96 && scope != CourseScope::Present;
+    let show_status = area.width >= 52 && scope != CourseScope::Present;
     let capacity = if show_header {
         area.height.saturating_sub(1) as usize
     } else {
@@ -95,11 +215,27 @@ fn render_table(frame: &mut Frame<'_>, area: Rect, rows: &[CourseRow], scroll: S
             } else {
                 Style::default()
             };
-            Row::new([
+            let name_style = if course.unpublished || course.access_restricted_by_date {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            let mut cells = vec![
                 Cell::from(fav).style(fav_style),
-                Cell::from(code),
-                Cell::from(name),
-            ])
+                Cell::from(code).style(name_style),
+                Cell::from(name).style(name_style),
+            ];
+            if show_term {
+                cells.push(
+                    Cell::from(course.term_name.as_deref().unwrap_or("-"))
+                        .style(Style::default().fg(Color::Gray)),
+                );
+            }
+            if show_status {
+                let (badge, style) = status_badge(course, scope, now);
+                cells.push(Cell::from(badge).style(style));
+            }
+            Row::new(cells)
         })
         .collect();
 
@@ -110,11 +246,17 @@ fn render_table(frame: &mut Frame<'_>, area: Rect, rows: &[CourseRow], scroll: S
     } else {
         8
     };
-    let widths = [
+    let mut widths = vec![
         Constraint::Length(1),
         Constraint::Length(code_width),
         Constraint::Min(8),
     ];
+    if show_term {
+        widths.push(Constraint::Length(20));
+    }
+    if show_status {
+        widths.push(Constraint::Length(12));
+    }
 
     let mut table = Table::new(table_rows, widths)
         .column_spacing(2)
@@ -126,12 +268,18 @@ fn render_table(frame: &mut Frame<'_>, area: Rect, rows: &[CourseRow], scroll: S
         );
 
     if show_header {
-        let header = Row::new([
+        let mut header_cells = vec![
             Cell::from("*"),
             Cell::from("Code"),
             Cell::from("Course Name"),
-        ])
-        .style(
+        ];
+        if show_term {
+            header_cells.push(Cell::from("Term"));
+        }
+        if show_status {
+            header_cells.push(Cell::from("Status"));
+        }
+        let header = Row::new(header_cells).style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -215,6 +363,11 @@ mod tests {
             name: name.into(),
             course_code: code.into(),
             is_favorite,
+            term_name: None,
+            start_at: None,
+            end_at: None,
+            unpublished: false,
+            access_restricted_by_date: false,
         }
     }
 
@@ -242,12 +395,50 @@ mod tests {
             assert!(text.contains("HIST 10"));
             assert!(text.contains("World History"));
 
-            // Verify only the favorite row gets '*' in the marker column (x == 1 inside border).
+            // Verify only the favorite row gets '*' in the marker column (below tabs + header).
             let buf = render_to_buffer(w, h, &page, &entry);
-            assert_eq!(buf[(1, 2)].symbol(), "*");
-            assert_eq!(buf[(1, 3)].symbol(), " ");
+            assert_eq!(buf[(1, 3)].symbol(), "*");
             assert_eq!(buf[(1, 4)].symbol(), " ");
+            assert_eq!(buf[(1, 5)].symbol(), " ");
         }
+    }
+
+    #[test]
+    fn renders_future_scope_with_upcoming_and_unpublished_badges() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).expect("valid date");
+        let mut entry = NavEntry::courses(day);
+        entry.course_scope = CourseScope::Future;
+        let future_start = chrono::Utc::now() + chrono::Duration::days(15);
+        let page = Page::from_rows(vec![
+            CourseRow {
+                id: Id(125607),
+                name: "Differential Equations".into(),
+                course_code: "AMTH 106".into(),
+                is_favorite: Some(false),
+                term_name: Some("Winter 2027 Quarter".into()),
+                start_at: Some(future_start),
+                end_at: None,
+                unpublished: false,
+                access_restricted_by_date: false,
+            },
+            CourseRow {
+                id: Id(125543),
+                name: "Electric Circuits II".into(),
+                course_code: "ECEN 100".into(),
+                is_favorite: Some(false),
+                term_name: Some("Winter 2027 Quarter".into()),
+                start_at: Some(future_start),
+                end_at: None,
+                unpublished: true,
+                access_restricted_by_date: false,
+            },
+        ]);
+
+        let text = buffer_text(&render_to_buffer(120, 24, &page, &entry));
+        assert!(text.contains("[UPCOMING]"));
+        assert!(text.contains("[UNPUB]"));
+        assert!(text.contains("Winter 2027 Quarter"));
+        assert!(text.contains("Hasn't started yet"));
     }
 
     #[test]

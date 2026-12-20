@@ -84,19 +84,35 @@ pub fn render_course_home(
         return;
     }
 
+    let future_start = course.start_at.filter(|s| *s > chrono::Utc::now());
+    let notice_height = u16::from(future_start.is_some() && area.height >= 6);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
+            Constraint::Length(notice_height),
             Constraint::Length(1),
             Constraint::Min(0),
         ])
         .split(area);
 
     render_course_header(frame, chunks[0], course, body, entry);
-    render_course_nav_bar(frame, chunks[1], body, entry);
+    if let Some(start) = future_start
+        && notice_height > 0
+    {
+        let local = start.with_timezone(&chrono::Local);
+        let msg = format!(
+            "Note: This course hasn't started yet. You will not be able to participate until {}.",
+            local.format("%b %-d, %Y at %-I:%M %p %Z")
+        );
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(Color::Yellow)),
+            chunks[1],
+        );
+    }
+    render_course_nav_bar(frame, chunks[2], body, entry);
 
-    let body_area = chunks[2];
+    let body_area = chunks[3];
     if body_area.height == 0 {
         return;
     }
@@ -803,6 +819,8 @@ mod tests {
             default_view: Some(HomeKind::Wiki),
             default_view_raw: Some("wiki".into()),
             syllabus_body: None,
+            start_at: None,
+            end_at: None,
             apply_assignment_group_weights: false,
             has_grading_periods: false,
             has_weighted_grading_periods: false,

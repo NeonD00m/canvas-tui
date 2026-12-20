@@ -69,6 +69,24 @@ pub enum HomeKind {
     Assignments,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CourseScope {
+    #[default]
+    Present,
+    Future,
+    Past,
+}
+
+impl CourseScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            CourseScope::Present => "Present",
+            CourseScope::Future => "Future",
+            CourseScope::Past => "Past",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardLane {
     Upcoming,
@@ -171,6 +189,7 @@ pub struct NavEntry {
     pub route: Route,
     pub resolved_home: Option<HomeKind>,
     pub home_override: Option<HomeKind>,
+    pub course_scope: CourseScope,
     pub dashboard_lane: DashboardLane,
     pub dashboard_day: NaiveDate,
     pub past_window: u16,
@@ -186,6 +205,7 @@ impl NavEntry {
             route,
             resolved_home: None,
             home_override: None,
+            course_scope: CourseScope::Present,
             dashboard_lane: DashboardLane::Upcoming,
             dashboard_day,
             past_window: 0,

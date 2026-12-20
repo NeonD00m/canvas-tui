@@ -9,6 +9,11 @@ pub struct CourseRow {
     pub name: Box<str>,
     pub course_code: Box<str>,
     pub is_favorite: Option<bool>,
+    pub term_name: Option<Box<str>>,
+    pub start_at: Option<DateTime<Utc>>,
+    pub end_at: Option<DateTime<Utc>>,
+    pub unpublished: bool,
+    pub access_restricted_by_date: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +30,8 @@ pub struct Course {
     pub default_view: Option<HomeKind>,
     pub default_view_raw: Option<Box<str>>,
     pub syllabus_body: Option<Box<str>>,
+    pub start_at: Option<DateTime<Utc>>,
+    pub end_at: Option<DateTime<Utc>>,
     pub apply_assignment_group_weights: bool,
     pub has_grading_periods: bool,
     pub has_weighted_grading_periods: bool,

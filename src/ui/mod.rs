@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::limits;
 use crate::models::common::ApiErrorKind;
-use crate::state::navigation::{DashboardLane, HomeKind, Route};
+use crate::state::navigation::{CourseScope, DashboardLane, HomeKind, Route};
 use crate::state::reduce::Action;
 use crate::state::{AppState, Screen, Session, ViewData};
 use crate::terminal::cap_viewport;
@@ -68,6 +68,10 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         app.active_tab().map(|t| &t.current.route),
         Some(Route::Dashboard)
     );
+    let on_courses = matches!(
+        app.active_tab().map(|t| &t.current.route),
+        Some(Route::Courses)
+    );
     let on_grades = matches!(
         app.active_tab().map(|t| &t.current.route),
         Some(Route::Grades { .. })
@@ -114,6 +118,9 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         KeyCode::Char('p') if course_id.is_some() => {
             course_id.map(|course| Action::Navigate(Route::Roster { course }))
         }
+        KeyCode::Char('p') if on_courses => Some(Action::SetCourseScope(CourseScope::Present)),
+        KeyCode::Char('f') if on_courses => Some(Action::SetCourseScope(CourseScope::Future)),
+        KeyCode::Char('x') if on_courses => Some(Action::SetCourseScope(CourseScope::Past)),
         KeyCode::Char('u') if on_dashboard => {
             Some(Action::SetDashboardLane(DashboardLane::Upcoming))
         }
@@ -301,11 +308,14 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let tab = app.active_tab();
     let on_dashboard = matches!(tab.map(|t| &t.current.route), Some(Route::Dashboard));
+    let on_courses = matches!(tab.map(|t| &t.current.route), Some(Route::Courses));
     let on_course = tab.and_then(|t| t.current.route.course_id()).is_some();
     let shortcuts = if app.editor.is_some() {
         "Score Editor: type 0-9/. | Backspace | Enter Commit | Esc Cancel"
     } else if on_dashboard {
         "u/e/x/o Lanes | Shift+[/] Past | [/] Page | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+    } else if on_courses {
+        "p/f/x Present/Future/Past | [/] Page | Enter Open | t Dash | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
     } else if matches!(tab.map(|t| &t.current.route), Some(Route::Grades { .. })) {
         "Enter Edit | Del Clear | v Mode | h/m/a/p/g/f Nav | t Dash | c Courses | Alt+←/→ Hist | q Quit"
     } else if matches!(tab.map(|t| &t.current.route), Some(Route::Files { .. })) {

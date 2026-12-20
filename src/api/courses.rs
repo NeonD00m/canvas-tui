@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -8,54 +10,134 @@ use crate::api::client::{
 use crate::limits;
 use crate::models::common::{ApiResult, CourseInclude, Id, Page, bounded_sanitized_multiline};
 use crate::models::course::{Course, CourseRow, EnrollmentTotals, FeedKind, FeedRow, FeedTarget};
-use crate::state::navigation::{HomeKind, PageAt};
+use crate::state::navigation::{CourseScope, HomeKind, PageAt};
 
 const COURSES_PATH: &str = "/api/v1/courses";
+const MAX_SCOPED_COURSE_PAGES: usize = 8;
 
 impl CanvasClient {
     /// Fetch active available courses with favorite flags, preserving Canvas order.
     pub async fn courses(&self, at: &PageAt) -> ApiResult<Page<CourseRow>> {
-        let request_url = build_page_url(
-            COURSES_PATH,
-            &[
-                ("enrollment_state", "active"),
-                ("state[]", "available"),
-                ("include[]", "favorites"),
-            ],
-            at,
-        )?;
-        let (raw, links): (Vec<CourseRowDto>, _) =
-            self.get_json_collection(&request_url, COURSES_PATH).await?;
+        self.courses_scoped(CourseScope::Present, at, Utc::now())
+            .await
+    }
 
-        let rows = raw
-            .into_iter()
-            .take(limits::MAX_ROWS_PER_PAGE)
-            .map(|dto| {
-                let code = dto.course_code.as_deref().map(str::trim).unwrap_or("");
-                let name = dto
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| (!code.is_empty()).then_some(code))
-                    .map(|s| sanitize_bounded(s, limits::MAX_TITLE_BYTES))
-                    .unwrap_or_else(|| {
-                        sanitize_bounded(&format!("Course {}", dto.id), limits::MAX_TITLE_BYTES)
-                    });
-                CourseRow {
-                    id: dto.id,
-                    name,
-                    course_code: sanitize_bounded(code, limits::MAX_TITLE_BYTES),
-                    is_favorite: dto.is_favorite,
+    /// Fetch courses for a specific enrollment scope (`Present`, `Future`, or `Past`).
+    pub async fn courses_scoped(
+        &self,
+        scope: CourseScope,
+        at: &PageAt,
+        now: DateTime<Utc>,
+    ) -> ApiResult<Page<CourseRow>> {
+        match scope {
+            CourseScope::Present => {
+                let request_url = build_page_url(
+                    COURSES_PATH,
+                    &[
+                        ("enrollment_state", "active"),
+                        ("state[]", "available"),
+                        ("include[]", "favorites"),
+                        ("include[]", "term"),
+                    ],
+                    at,
+                )?;
+                let (raw, links): (Vec<CourseRowDto>, _) =
+                    self.get_json_collection(&request_url, COURSES_PATH).await?;
+
+                let rows = raw
+                    .into_iter()
+                    .take(limits::MAX_ROWS_PER_PAGE)
+                    .map(map_course_row)
+                    .collect();
+
+                Ok(Page {
+                    rows,
+                    prev: links.prev,
+                    next: links.next,
+                })
+            }
+            CourseScope::Future => {
+                let all = self
+                    .fetch_course_pages(&[
+                        ("state[]", "available"),
+                        ("state[]", "unpublished"),
+                        ("include[]", "favorites"),
+                        ("include[]", "term"),
+                    ])
+                    .await?;
+                let mut rows: Vec<CourseRow> = all
+                    .into_iter()
+                    .filter(|row| row.start_at.is_some_and(|s| s > now))
+                    .collect();
+                // Show published (openable) future courses first, then by start date, then name.
+                rows.sort_by(|a, b| {
+                    a.unpublished
+                        .cmp(&b.unpublished)
+                        .then_with(|| a.start_at.cmp(&b.start_at))
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                rows.truncate(limits::MAX_ROWS_PER_PAGE);
+                Ok(Page::from_rows(rows))
+            }
+            CourseScope::Past => {
+                let all = self
+                    .fetch_course_pages(&[
+                        ("enrollment_state", "completed"),
+                        ("include[]", "favorites"),
+                        ("include[]", "term"),
+                    ])
+                    .await?;
+                let mut rows: Vec<CourseRow> = all
+                    .into_iter()
+                    .filter(|row| {
+                        let is_future = row.start_at.is_some_and(|s| s > now);
+                        !is_future
+                            && (row.access_restricted_by_date
+                                || row.end_at.is_some_and(|e| e < now))
+                    })
+                    .collect();
+                // Most recent past courses first, date-restricted unnamed ones last.
+                rows.sort_by(|a, b| {
+                    a.access_restricted_by_date
+                        .cmp(&b.access_restricted_by_date)
+                        .then_with(|| b.end_at.cmp(&a.end_at))
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                rows.truncate(limits::MAX_ROWS_PER_PAGE);
+                Ok(Page::from_rows(rows))
+            }
+        }
+    }
+
+    async fn fetch_course_pages(&self, fixed_query: &[(&str, &str)]) -> ApiResult<Vec<CourseRow>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut page_at = PageAt {
+            cursor: None,
+            ordinal: 0,
+            page_size: limits::MAX_ROWS_PER_PAGE as u8,
+        };
+
+        for _ in 0..MAX_SCOPED_COURSE_PAGES {
+            let request_url = build_page_url(COURSES_PATH, fixed_query, &page_at)?;
+            let (raw, links): (Vec<CourseRowDto>, _) =
+                self.get_json_collection(&request_url, COURSES_PATH).await?;
+            for dto in raw {
+                if seen.insert(dto.id) {
+                    out.push(map_course_row(dto));
                 }
-            })
-            .collect();
-
-        Ok(Page {
-            rows,
-            prev: links.prev,
-            next: links.next,
-        })
+            }
+            match links.next {
+                Some(next) => {
+                    page_at.cursor = Some(next);
+                    page_at.ordinal = page_at.ordinal.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// Fetch course metadata, optionally including `syllabus_body` or grade totals.
@@ -103,6 +185,8 @@ impl CanvasClient {
             default_view,
             default_view_raw,
             syllabus_body,
+            start_at: dto.start_at,
+            end_at: dto.end_at,
             apply_assignment_group_weights: dto.apply_assignment_group_weights,
             has_grading_periods: dto.has_grading_periods,
             has_weighted_grading_periods: dto.has_weighted_grading_periods,
@@ -150,6 +234,12 @@ impl CanvasClient {
 }
 
 #[derive(Deserialize)]
+struct CourseTermDto {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CourseRowDto {
     #[serde(deserialize_with = "deserialize_id")]
     id: Id,
@@ -159,6 +249,54 @@ struct CourseRowDto {
     course_code: Option<String>,
     #[serde(default)]
     is_favorite: Option<bool>,
+    #[serde(default)]
+    workflow_state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_default_false")]
+    access_restricted_by_date: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    start_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    end_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    term: Option<CourseTermDto>,
+}
+
+fn map_course_row(dto: CourseRowDto) -> CourseRow {
+    let code = dto.course_code.as_deref().map(str::trim).unwrap_or("");
+    let fallback_name = if dto.access_restricted_by_date {
+        format!("Restricted past course (ID {})", dto.id)
+    } else {
+        format!("Course {}", dto.id)
+    };
+    let name = dto
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!code.is_empty()).then_some(code))
+        .map(|s| sanitize_bounded(s, limits::MAX_TITLE_BYTES))
+        .unwrap_or_else(|| sanitize_bounded(&fallback_name, limits::MAX_TITLE_BYTES));
+    let term_name = dto
+        .term
+        .and_then(|t| t.name)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_bounded(&s, limits::MAX_TITLE_BYTES));
+    let unpublished = dto
+        .workflow_state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("unpublished"));
+    CourseRow {
+        id: dto.id,
+        name,
+        course_code: sanitize_bounded(code, limits::MAX_TITLE_BYTES),
+        is_favorite: dto.is_favorite,
+        term_name,
+        start_at: dto.start_at,
+        end_at: dto.end_at,
+        unpublished,
+        access_restricted_by_date: dto.access_restricted_by_date,
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,6 +311,10 @@ struct CourseDto {
     default_view: Option<String>,
     #[serde(default)]
     syllabus_body: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    start_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    end_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "deserialize_opt_bool_default_false")]
     apply_assignment_group_weights: bool,
     #[serde(default, deserialize_with = "deserialize_opt_bool_default_false")]
