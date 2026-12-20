@@ -35,9 +35,22 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
     if ctrl {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => Some(Action::Quit),
-            KeyCode::Char('t') | KeyCode::Char('T') => Some(Action::NewTab),
-            KeyCode::Char('w') | KeyCode::Char('W') => Some(Action::CloseTab),
+            KeyCode::Char('t') | KeyCode::Char('T') if app.editor.is_none() => Some(Action::NewTab),
+            KeyCode::Char('w') | KeyCode::Char('W') if app.editor.is_none() => {
+                Some(Action::CloseTab)
+            }
             _ => None,
+        };
+    }
+
+    // Grade score editor consumes text keys, including digits and Tab, until Enter or Escape (§4).
+    if app.editor.is_some() {
+        return match key.code {
+            KeyCode::Enter => Some(Action::EditorCommit),
+            KeyCode::Esc => Some(Action::EditorCancel),
+            KeyCode::Backspace => Some(Action::EditorPop),
+            KeyCode::Char(c) => Some(Action::EditorPush(c)),
+            _ => Some(Action::EditorIgnore),
         };
     }
 
@@ -54,6 +67,10 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         app.active_tab().map(|t| &t.current.route),
         Some(Route::Dashboard)
     );
+    let on_grades = matches!(
+        app.active_tab().map(|t| &t.current.route),
+        Some(Route::Grades { .. })
+    );
 
     match key.code {
         KeyCode::Tab if shift => Some(Action::PrevTab),
@@ -64,6 +81,11 @@ pub fn key_to_action(key: KeyEvent, app: &AppState) -> Option<Action> {
         KeyCode::PageUp => Some(Action::PageSelection(-1)),
         KeyCode::PageDown => Some(Action::PageSelection(1)),
         KeyCode::Enter => Some(Action::Activate),
+        KeyCode::Delete if on_grades => Some(Action::ClearScoreOverride),
+        KeyCode::Char('v') if on_grades => Some(Action::ToggleGradeMode),
+        KeyCode::Char('g') if course_id.is_some() => {
+            course_id.map(|course| Action::Navigate(Route::Grades { course }))
+        }
         KeyCode::Char('P') => Some(Action::SwapPane),
         KeyCode::Char('p') if shift => Some(Action::SwapPane),
         KeyCode::Char('{') => Some(Action::ShiftPastWindow(1)),
@@ -241,6 +263,14 @@ fn render_body(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             }
             ViewData::Roster(page) => content::render_roster(frame, area, page, &tab.current),
             ViewData::Assignment(v) => assignment::render(frame, area, v, &tab.current),
+            ViewData::Grades(gv) => grades::render(
+                frame,
+                area,
+                gv,
+                &tab.current,
+                &tab.what_if,
+                app.editor.as_ref(),
+            ),
             _ => {
                 let p = Paragraph::new("View renderer not wired in this commit.")
                     .block(Block::default().borders(Borders::ALL).title(" View "));
@@ -268,10 +298,14 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let tab = app.active_tab();
     let on_dashboard = matches!(tab.map(|t| &t.current.route), Some(Route::Dashboard));
     let on_course = tab.and_then(|t| t.current.route.course_id()).is_some();
-    let shortcuts = if on_dashboard {
+    let shortcuts = if app.editor.is_some() {
+        "Score Editor: type 0-9/. | Backspace | Enter Commit | Esc Cancel"
+    } else if on_dashboard {
         "u/e/x/o Lanes | Shift+[/] Past | [/] Page | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
+    } else if matches!(tab.map(|t| &t.current.route), Some(Route::Grades { .. })) {
+        "Enter Edit | Del Clear | v Mode | h/m/a/p/g Nav | t Dash | c Courses | Alt+←/→ Hist | q Quit"
     } else if on_course {
-        "h Home | m Mod | a Asgn | p Ppl | Shift+P Pane | [/] Page | Enter Open | t Dash | c Courses | q Quit"
+        "h Home | m Mod | a Asgn | p Ppl | g Grd | Shift+P Pane | [/] Page | Enter Open | t Dash | q Quit"
     } else {
         "[/] Page | Enter Open | t Dash | c Courses | r Reload | Ctrl+T/W Tab | Alt+←/→ Hist | q Quit"
     };

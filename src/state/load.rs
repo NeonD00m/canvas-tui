@@ -7,6 +7,7 @@ use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, Page, Timelin
 use crate::models::content::{ModuleView, SyllabusView};
 use crate::models::dashboard::DashboardView;
 use crate::models::document::TextDocument;
+use crate::models::grades::{GradeMode, GradeReport, GradeView};
 use crate::state::navigation::{DashboardLane, HomeKind, NavEntry, PageAt, Route};
 use crate::state::{HomeBody, LoadPayload, LoadReply, LoadRequest, ViewData};
 
@@ -83,6 +84,23 @@ async fn dispatch(client: &CanvasClient, entry: &NavEntry, self_id: Id) -> ApiRe
                 resolved_home: None,
                 reset_positions: false,
                 view: Box::new(ViewData::Assignment(view)),
+            })
+        }
+        Route::Grades { course } => {
+            let data = client.gradebook(*course, self_id).await?;
+            let actual = crate::grade_calc::calculate(&data, GradeMode::GradedOnly, None, None);
+            let projected = GradeReport {
+                percent: actual.percent,
+                groups: actual.groups.clone(),
+            };
+            Ok(LoadPayload {
+                resolved_home: None,
+                reset_positions: false,
+                view: Box::new(ViewData::Grades(GradeView {
+                    data,
+                    actual,
+                    projected,
+                })),
             })
         }
         _ => Err(ApiError::new(

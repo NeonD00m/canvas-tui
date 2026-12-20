@@ -30,6 +30,13 @@ pub enum Action {
     NextPage,
     SmallerPageRetry,
     Activate,
+    ToggleGradeMode,
+    ClearScoreOverride,
+    EditorPush(char),
+    EditorPop,
+    EditorCommit,
+    EditorCancel,
+    EditorIgnore,
     MoveSelection(isize),
     PageSelection(isize),
     Reload,
@@ -148,6 +155,128 @@ pub fn reduce(app: &mut AppState, action: Action, today: NaiveDate) -> AppEffect
         Action::NextPage => step_page(app, true),
         Action::SmallerPageRetry => retry_smaller_page(app),
         Action::Activate => activate_selected(app, today),
+        Action::ToggleGradeMode => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let Screen::Ready { view, .. } = &mut app.screen else {
+                return AppEffect::None;
+            };
+            let ViewData::Grades(gv) = view.as_mut() else {
+                return AppEffect::None;
+            };
+            match crate::state::grades::toggle_mode(&mut app.tabs[idx].what_if, gv) {
+                Ok(mode) => {
+                    let label = match mode {
+                        crate::models::grades::GradeMode::GradedOnly => "Graded only",
+                        crate::models::grades::GradeMode::AllEligible => "All eligible",
+                    };
+                    app.set_status(format!("Grade mode: {label}"));
+                }
+                Err(msg) => app.set_status(msg),
+            }
+            AppEffect::None
+        }
+        Action::ClearScoreOverride => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let selected = app.tabs[idx].current.scroll[0].selected;
+            let Screen::Ready { view, .. } = &mut app.screen else {
+                return AppEffect::None;
+            };
+            let ViewData::Grades(gv) = view.as_mut() else {
+                return AppEffect::None;
+            };
+            let Some(assignment) = crate::ui::grades::selected_assignment(gv, selected) else {
+                return AppEffect::None;
+            };
+            let course = gv.data.course;
+            if crate::state::grades::clear_override(
+                course,
+                assignment,
+                &mut app.tabs[idx].what_if,
+                gv,
+            ) {
+                app.set_status("Cleared What-If override");
+            } else {
+                app.set_status("No What-If override on this assignment");
+            }
+            AppEffect::None
+        }
+        Action::EditorPush(ch) => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let (Some(editor), Screen::Ready { view, .. }) = (&mut app.editor, &mut app.screen)
+            else {
+                return AppEffect::None;
+            };
+            let ViewData::Grades(gv) = view.as_mut() else {
+                return AppEffect::None;
+            };
+            match crate::state::grades::push_editor_char(editor, ch, &app.tabs[idx].what_if, gv) {
+                Ok(_) => app.clear_status(),
+                Err(msg) => app.set_status(msg),
+            }
+            AppEffect::None
+        }
+        Action::EditorPop => {
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let (Some(editor), Screen::Ready { view, .. }) = (&mut app.editor, &mut app.screen)
+            else {
+                return AppEffect::None;
+            };
+            let ViewData::Grades(gv) = view.as_mut() else {
+                return AppEffect::None;
+            };
+            match crate::state::grades::pop_editor_char(editor, &app.tabs[idx].what_if, gv) {
+                Ok(_) => app.clear_status(),
+                Err(msg) => app.set_status(msg),
+            }
+            AppEffect::None
+        }
+        Action::EditorCommit => {
+            let Some(editor) = app.editor.take() else {
+                return AppEffect::None;
+            };
+            let Some(idx) = app.active_tab_index() else {
+                return AppEffect::None;
+            };
+            let Screen::Ready { view, .. } = &mut app.screen else {
+                return AppEffect::None;
+            };
+            let ViewData::Grades(gv) = view.as_mut() else {
+                return AppEffect::None;
+            };
+            match crate::state::grades::commit_editor(
+                editor.clone(),
+                &mut app.tabs[idx].what_if,
+                gv,
+            ) {
+                Ok(Some(val)) => app.set_status(format!("Saved What-If score: {val}")),
+                Ok(None) => app.set_status("Cleared What-If override"),
+                Err(msg) => {
+                    app.editor = Some(editor);
+                    app.set_status(msg);
+                }
+            }
+            AppEffect::None
+        }
+        Action::EditorCancel => {
+            app.editor = None;
+            if let Some(idx) = app.active_tab_index()
+                && let Screen::Ready { view, .. } = &mut app.screen
+                && let ViewData::Grades(gv) = view.as_mut()
+            {
+                crate::state::grades::cancel_editor(&app.tabs[idx].what_if, gv);
+            }
+            app.clear_status();
+            AppEffect::None
+        }
+        Action::EditorIgnore => AppEffect::None,
         Action::MoveSelection(delta) => {
             move_selection(app, delta);
             AppEffect::None
@@ -173,13 +302,16 @@ pub fn install_load_reply(app: &mut AppState, reply: LoadReply) -> bool {
     }
 
     match reply.result {
-        Ok(payload) => {
+        Ok(mut payload) => {
             if let Some(tab) = app.active_tab_mut() {
                 if let Some(resolved) = payload.resolved_home {
                     tab.current.resolved_home = Some(resolved);
                 }
                 if payload.reset_positions {
                     tab.current.reset_positions();
+                }
+                if let ViewData::Grades(gv) = payload.view.as_mut() {
+                    crate::state::grades::rebuild_reports(&tab.what_if, gv);
                 }
                 clamp_scroll_for_view(tab, &payload.view);
             }
@@ -224,6 +356,7 @@ pub fn view_row_counts(view: &ViewData) -> (usize, usize) {
         ViewData::Dashboard(v) => (v.page.rows.len(), 0),
         ViewData::Courses(page) => (page.rows.len(), 0),
         ViewData::Roster(page) => (page.rows.len(), 0),
+        ViewData::Grades(gv) => (crate::ui::grades::row_count(gv), 0),
         ViewData::Modules(mv) => module_view_counts(mv),
         ViewData::Page(doc) | ViewData::Announcement(doc) => (doc.lines.len().max(1), 0),
         ViewData::Assignment(v) => {
@@ -371,6 +504,7 @@ enum ActivateOutcome {
     None,
     Navigate(Route),
     ToggleModule(crate::models::common::Id),
+    OpenScoreEditor(crate::models::common::Id, crate::models::common::Id),
     OpenUrl(Box<str>),
 }
 
@@ -411,6 +545,9 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
                     .unwrap_or(ActivateOutcome::None),
                 ViewData::Modules(mv) => course
                     .map(|c| resolve_module_activate(mv, c, pane, selected))
+                    .unwrap_or(ActivateOutcome::None),
+                ViewData::Grades(gv) => crate::ui::grades::selected_assignment(gv, selected)
+                    .map(|assignment| ActivateOutcome::OpenScoreEditor(gv.data.course, assignment))
                     .unwrap_or(ActivateOutcome::None),
                 ViewData::CourseHome { course, body } => match body {
                     HomeBody::Feed(page) => page
@@ -482,6 +619,18 @@ fn activate_selected(app: &mut AppState, today: NaiveDate) -> AppEffect {
             entry.scroll[1] = Default::default();
             app.clear_status();
             request_current_load(app)
+        }
+        ActivateOutcome::OpenScoreEditor(course, assignment) => {
+            let Some(tab) = app.active_tab() else {
+                return AppEffect::None;
+            };
+            app.editor = Some(crate::state::grades::open_editor(
+                course,
+                assignment,
+                &tab.what_if,
+            ));
+            app.set_status("Editing What-If score (Enter save, Esc cancel, empty clears)");
+            AppEffect::None
         }
         ActivateOutcome::OpenUrl(url) => AppEffect::OpenUrl(url),
     }
