@@ -103,6 +103,14 @@ impl From<FileDto> for FileRow {
     }
 }
 
+/// Outcome of a file download request, distinguishing newly streamed files from
+/// already-downloaded local files that matched metadata and freshness checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Downloaded(PathBuf),
+    Reused(PathBuf),
+}
+
 /// Private download metadata DTO. Deliberately does NOT implement `Debug` so the
 /// signed `url` cannot leak into logs or error formatting.
 #[derive(Deserialize)]
@@ -113,6 +121,10 @@ struct FileDownloadMetaDto {
     display_name: Option<String>,
     #[serde(rename = "content-type", default)]
     content_type: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    modified_at: Option<DateTime<Utc>>,
     #[serde(default)]
     url: Option<String>,
 }
@@ -159,7 +171,23 @@ impl CanvasClient {
 
     /// Resolve fresh file metadata, release the shared API permit, then stream the binary
     /// payload to an exclusive temporary file and publish it without clobbering.
+    #[allow(dead_code)]
     pub async fn download(&self, request: DownloadRequest) -> ApiResult<PathBuf> {
+        match self.download_or_reuse(request, false).await? {
+            DownloadOutcome::Downloaded(path) | DownloadOutcome::Reused(path) => Ok(path),
+        }
+    }
+
+    /// Resolve fresh file metadata; when `reuse_existing` is true and a regular file in
+    /// `request.directory` matches the sanitized filename (or up to
+    /// `limits::MAX_REUSE_CHECK_SUFFIXES` numbered siblings), exact `size`, and
+    /// `local_mtime >= remote_modified_at`, return `DownloadOutcome::Reused` without
+    /// downloading the file body.
+    pub async fn download_or_reuse(
+        &self,
+        request: DownloadRequest,
+        reuse_existing: bool,
+    ) -> ApiResult<DownloadOutcome> {
         if !request.directory.is_dir() {
             return Err(ApiError::new(
                 ApiErrorKind::LocalIo,
@@ -176,8 +204,25 @@ impl CanvasClient {
             filename,
             display_name,
             content_type: meta_content_type,
+            size,
+            modified_at,
             url,
         } = meta;
+
+        let raw_name = filename
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| display_name.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("");
+        let sanitized_name = sanitize_filename(raw_name, request.file);
+
+        if reuse_existing
+            && let Some(existing) =
+                find_matching_existing_file(&request.directory, &sanitized_name, size, modified_at)
+        {
+            drop((filename, display_name, url));
+            return Ok(DownloadOutcome::Reused(existing));
+        }
 
         let raw_url = url
             .as_deref()
@@ -191,12 +236,6 @@ impl CanvasClient {
             })?;
 
         let download_url = parse_and_validate_download_url(raw_url, self.base_url())?;
-        let raw_name = filename
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| display_name.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("");
-        let sanitized_name = sanitize_filename(raw_name, request.file);
         // Drop metadata strings (including the signed URL) before starting the transfer loop.
         drop((filename, display_name, url));
 
@@ -208,7 +247,8 @@ impl CanvasClient {
         );
 
         match tokio::time::timeout(limits::TRANSFER_DEADLINE, transfer_fut).await {
-            Ok(result) => result,
+            Ok(Ok(path)) => Ok(DownloadOutcome::Downloaded(path)),
+            Ok(Err(err)) => Err(err),
             Err(_elapsed) => Err(ApiError::new(
                 ApiErrorKind::Transport,
                 "file download exceeded transfer deadline",
@@ -594,6 +634,40 @@ fn format_collision_name(filename: &str, attempt: u32) -> String {
     let max_base = max_bytes.saturating_sub(suffix.len());
     let base_cut = truncate_utf8_bytes(filename, max_base).trim_end_matches(['.', ' ']);
     format!("{base_cut}{suffix}")
+}
+
+/// Search `dir` for `filename` and up to `limits::MAX_REUSE_CHECK_SUFFIXES` numbered
+/// siblings (`stem (1).ext`..`stem (16).ext`) that are regular non-symlink files
+/// matching `expected_size` and at least as fresh as `remote_modified_at`.
+fn find_matching_existing_file(
+    dir: &Path,
+    filename: &str,
+    expected_size: Option<u64>,
+    remote_modified_at: Option<DateTime<Utc>>,
+) -> Option<PathBuf> {
+    let expected = expected_size?;
+    for attempt in 0..=limits::MAX_REUSE_CHECK_SUFFIXES {
+        let candidate_name = format_collision_name(filename, attempt);
+        let candidate = dir.join(candidate_name);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() != expected {
+            continue;
+        }
+        if let Some(remote_dt) = remote_modified_at {
+            let Ok(local_sys) = meta.modified() else {
+                continue;
+            };
+            let local_dt: DateTime<Utc> = local_sys.into();
+            if local_dt < remote_dt {
+                continue;
+            }
+        }
+        let abs = std::path::absolute(&candidate).unwrap_or(candidate);
+        return Some(abs);
+    }
+    None
 }
 
 /// Atomically persist `temp_path` into `dir` using `persist_noclobber`, retrying with
@@ -1235,5 +1309,127 @@ mod tests {
         assert!(is_safe_to_open(Path::new("readme.txt")));
         assert!(is_safe_to_open(Path::new("slides.pptx")));
         assert!(is_safe_to_open(Path::new("LICENSE")));
+    }
+
+    #[test]
+    fn find_matching_existing_file_checks_size_freshness_and_numbered_siblings() {
+        let dir = tempdir().unwrap();
+        let past = DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let future = Utc::now() + chrono::Duration::hours(24);
+
+        let base = dir.path().join("homework.pdf");
+        std::fs::write(&base, b"12345").unwrap();
+
+        // Exact size + older remote modified_at -> reuses base file.
+        assert_eq!(
+            find_matching_existing_file(dir.path(), "homework.pdf", Some(5), Some(past)),
+            Some(std::path::absolute(&base).unwrap())
+        );
+        // Missing size -> never reuses.
+        assert_eq!(
+            find_matching_existing_file(dir.path(), "homework.pdf", None, Some(past)),
+            None
+        );
+        // Newer remote modified_at -> does not reuse stale local file.
+        assert_eq!(
+            find_matching_existing_file(dir.path(), "homework.pdf", Some(5), Some(future)),
+            None
+        );
+        // Stale base (size 5) + matching numbered sibling (size 7) -> reuses sibling.
+        let sibling = dir.path().join("homework (1).pdf");
+        std::fs::write(&sibling, b"1234567").unwrap();
+        assert_eq!(
+            find_matching_existing_file(dir.path(), "homework.pdf", Some(7), Some(past)),
+            Some(std::path::absolute(&sibling).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn download_or_reuse_skips_binary_fetch_when_matching_and_redownloads_on_save() {
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("syllabus.pdf");
+        std::fs::write(&existing, b"hello!").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = Url::parse(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let dl_url = format!("{base_url}files/syllabus.pdf");
+        let meta_body = serde_json::json!({
+            "filename": "syllabus.pdf",
+            "content-type": "application/pdf",
+            "size": 6,
+            "modified_at": "2020-01-01T00:00:00Z",
+            "url": dl_url,
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let req_line = head.lines().next().unwrap_or("").to_owned();
+                seen.push(req_line.clone());
+                if req_line.starts_with("GET /api/v1/courses/1/files/99 ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        meta_body.len(),
+                        meta_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = b"hello!";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                }
+            }
+            seen
+        });
+
+        let client = CanvasClient::new(base_url, AuthHeader::pat("tok").unwrap()).unwrap();
+        let req = DownloadRequest {
+            course: Id(1),
+            file: Id(99),
+            directory: dir.path().to_path_buf(),
+        };
+
+        // reuse_existing = true: hits metadata ONLY and returns Reused(existing).
+        let reused = client.download_or_reuse(req.clone(), true).await.unwrap();
+        assert_eq!(
+            reused,
+            DownloadOutcome::Reused(std::path::absolute(&existing).unwrap())
+        );
+
+        // reuse_existing = false: downloads a fresh numbered copy without clobbering.
+        let downloaded = client.download_or_reuse(req, false).await.unwrap();
+        match downloaded {
+            DownloadOutcome::Downloaded(p) => {
+                assert_eq!(p.file_name().unwrap(), "syllabus (1).pdf");
+            }
+            other => panic!("expected Downloaded, got {other:?}"),
+        }
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("GET /api/v1/courses/1/files/99 "));
+        assert!(seen[1].starts_with("GET /api/v1/courses/1/files/99 "));
+        assert!(seen[2].starts_with("GET /files/syllabus.pdf "));
     }
 }

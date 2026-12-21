@@ -73,3 +73,4 @@ pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_PROGRESS_SAMPLE_HZ: u32 = 10;
 pub const PROGRESS_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 pub const MAX_FILENAME_BYTES: usize = 120;
+pub const MAX_REUSE_CHECK_SUFFIXES: u32 = 16;

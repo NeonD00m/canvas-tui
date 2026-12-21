@@ -7,8 +7,6 @@ mod state;
 mod terminal;
 mod ui;
 
-use std::path::PathBuf;
-
 use chrono::Local;
 use crossterm::event::Event;
 use tokio::runtime::Builder;
@@ -17,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::client::CanvasClient;
-use crate::api::files::{is_safe_to_open, open_saved_file};
+use crate::api::files::{DownloadOutcome, is_safe_to_open, open_saved_file};
 use crate::config::load_config;
 use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Identity};
 use crate::state::load::load_view;
@@ -31,7 +29,7 @@ use crate::terminal::{TerminalGuard, drain_events};
 struct TransferJob {
     intent: TransferIntent,
     handle: JoinHandle<()>,
-    rx: oneshot::Receiver<ApiResult<PathBuf>>,
+    rx: oneshot::Receiver<ApiResult<DownloadOutcome>>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -152,26 +150,33 @@ async fn run() -> anyhow::Result<()> {
 
         if let Some(job) = transfer_job.as_mut() {
             match job.rx.try_recv() {
-                Ok(Ok(saved_path)) => {
+                Ok(Ok(outcome)) => {
                     let finished = transfer_job.take().expect("transfer job");
                     let _ = finished.handle.await;
+                    let (saved_path, reused) = match outcome {
+                        DownloadOutcome::Downloaded(p) => (p, false),
+                        DownloadOutcome::Reused(p) => (p, true),
+                    };
                     if finished.intent == TransferIntent::Open {
                         if is_safe_to_open(&saved_path) {
                             match open_saved_file(saved_path.clone()).await {
                                 Ok(()) => {
-                                    app.set_status(format!("Opened {}", saved_path.display()));
+                                    let verb = if reused { "Opened existing" } else { "Opened" };
+                                    app.set_status(format!("{verb} {}", saved_path.display()));
                                 }
                                 Err(err) => {
+                                    let label = if reused { "Existing" } else { "Saved" };
                                     app.set_status(format!(
-                                        "Saved {} (open failed: {})",
+                                        "{label} {} (open failed: {})",
                                         saved_path.display(),
                                         err.message
                                     ));
                                 }
                             }
                         } else {
+                            let label = if reused { "Existing" } else { "Saved" };
                             app.set_status(format!(
-                                "Saved {} (save-only file type)",
+                                "{label} {} (save-only file type)",
                                 saved_path.display()
                             ));
                         }
@@ -333,8 +338,9 @@ async fn start_transfer_job(
     }
     let (tx, rx) = oneshot::channel();
     let client = client.clone();
+    let reuse_existing = intent == TransferIntent::Open;
     let handle = tokio::spawn(async move {
-        let res = client.download(request).await;
+        let res = client.download_or_reuse(request, reuse_existing).await;
         let _ = tx.send(res);
     });
     *slot = Some(TransferJob { intent, handle, rx });
