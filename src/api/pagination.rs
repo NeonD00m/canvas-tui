@@ -451,11 +451,11 @@ mod tests {
     use super::*;
 
     fn base_url() -> Url {
-        Url::parse("https://camino.instructure.com").unwrap()
+        Url::parse("https://canvas.example.edu").unwrap()
     }
 
     fn req_courses() -> Url {
-        Url::parse("https://camino.instructure.com/api/v1/courses?per_page=32").unwrap()
+        Url::parse("https://canvas.example.edu/api/v1/courses?per_page=32").unwrap()
     }
 
     fn make_headers(values: &[&str]) -> HeaderMap {
@@ -469,8 +469,8 @@ mod tests {
     #[test]
     fn parses_multiple_link_headers() {
         let headers = make_headers(&[
-            r#"<https://camino.instructure.com/api/v1/courses?page=prev&per_page=32>; rel="prev""#,
-            r#"<https://camino.instructure.com/api/v1/courses?page=next&per_page=32>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?page=prev&per_page=32>; rel="prev""#,
+            r#"<https://canvas.example.edu/api/v1/courses?page=next&per_page=32>; rel="next""#,
         ]);
 
         let links = parse_link_headers(&headers, &base_url(), &req_courses()).unwrap();
@@ -486,12 +486,12 @@ mod tests {
 
     #[test]
     fn handles_commas_in_uris_and_quoted_params_with_escaped_quotes() {
-        let raw = r#"<https://camino.instructure.com/api/v1/courses?a=1,2&bookmark=ok>; title="a, b; rel=prev \"quoted\""; REL="NEXT last""#;
+        let raw = r#"<https://canvas.example.edu/api/v1/courses?a=1,2&bookmark=ok>; title="a, b; rel=prev \"quoted\""; REL="NEXT last""#;
         let parsed = parse_link_header_value(raw);
         assert_eq!(parsed.len(), 1);
         assert_eq!(
             parsed[0].0,
-            "https://camino.instructure.com/api/v1/courses?a=1,2&bookmark=ok"
+            "https://canvas.example.edu/api/v1/courses?a=1,2&bookmark=ok"
         );
         assert_eq!(parsed[0].1, vec!["next", "last"]);
 
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn handles_unquoted_rel_extra_params_and_mixed_case() {
-        let raw = r#"<https://camino.instructure.com/api/v1/courses?bookmark=2>; foo=bar; ReL=NeXt; baz="1,2", <https://camino.instructure.com/api/v1/courses?bookmark=0>; type="text/plain"; rel=FIRST"#;
+        let raw = r#"<https://canvas.example.edu/api/v1/courses?bookmark=2>; foo=bar; ReL=NeXt; baz="1,2", <https://canvas.example.edu/api/v1/courses?bookmark=0>; type="text/plain"; rel=FIRST"#;
         let headers = make_headers(&[raw]);
         let links = parse_link_headers(&headers, &base_url(), &req_courses()).unwrap();
         assert!(links.prev.is_none());
@@ -519,14 +519,14 @@ mod tests {
     #[test]
     fn honors_first_rel_parameter_only_per_rfc8288() {
         let raw =
-            r#"<https://camino.instructure.com/api/v1/courses?bookmark=2>; rel="next"; rel="prev""#;
+            r#"<https://canvas.example.edu/api/v1/courses?bookmark=2>; rel="next"; rel="prev""#;
         let parsed = parse_link_header_value(raw);
         assert_eq!(parsed[0].1, vec!["next"]);
     }
 
     #[test]
     fn ignores_non_navigation_rels_even_if_external() {
-        let raw = r#"<https://other.example/docs>; rel="help", <https://camino.instructure.com/api/v1/courses?bookmark=2>; rel="next""#;
+        let raw = r#"<https://other.example/docs>; rel="help", <https://canvas.example.edu/api/v1/courses?bookmark=2>; rel="next""#;
         let headers = make_headers(&[raw]);
         let links = parse_link_headers(&headers, &base_url(), &req_courses()).unwrap();
         assert!(links.prev.is_none());
@@ -565,8 +565,8 @@ mod tests {
         );
 
         // Non-loopback HTTP base is still rejected.
-        let bad_base = Url::parse("http://camino.instructure.com").unwrap();
-        let bad_req = Url::parse("http://camino.instructure.com/api/v1/courses").unwrap();
+        let bad_base = Url::parse("http://canvas.example.edu").unwrap();
+        let bad_req = Url::parse("http://canvas.example.edu/api/v1/courses").unwrap();
         let err = parse_link_headers(&headers, &bad_base, &bad_req).unwrap_err();
         assert_eq!(err.kind, ApiErrorKind::InvalidResponse);
     }
@@ -576,8 +576,8 @@ mod tests {
         let cases = [
             r#"<https://evil.example/api/v1/courses?bookmark=2>; rel="next""#,
             r#"<//evil.example/api/v1/courses?bookmark=2>; rel="next""#,
-            r#"<http://camino.instructure.com/api/v1/courses?bookmark=2>; rel="next""#,
-            r#"<https://camino.instructure.com:8443/api/v1/courses?bookmark=2>; rel="next""#,
+            r#"<http://canvas.example.edu/api/v1/courses?bookmark=2>; rel="next""#,
+            r#"<https://canvas.example.edu:8443/api/v1/courses?bookmark=2>; rel="next""#,
         ];
 
         for raw in cases {
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn accepts_explicit_default_https_port() {
         let headers = make_headers(&[
-            r#"<https://camino.instructure.com:443/api/v1/courses?bookmark=2>; rel="next""#,
+            r#"<https://canvas.example.edu:443/api/v1/courses?bookmark=2>; rel="next""#,
         ]);
         let links = parse_link_headers(&headers, &base_url(), &req_courses()).unwrap();
         assert_eq!(
@@ -602,12 +602,12 @@ mod tests {
     #[test]
     fn rejects_path_change_userinfo_and_fragments() {
         let cases = [
-            r#"<https://camino.instructure.com/api/v1/users?bookmark=2>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/users?bookmark=2>; rel="next""#,
             r#"</api/v1/courses/../users?bookmark=2>; rel="next""#,
-            r#"<https://user:pass@camino.instructure.com/api/v1/courses?bookmark=2>; rel="next""#,
-            r#"<https://@camino.instructure.com/api/v1/courses?bookmark=2>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?bookmark=2#section>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?bookmark=2#>; rel="next""#,
+            r#"<https://user:pass@canvas.example.edu/api/v1/courses?bookmark=2>; rel="next""#,
+            r#"<https://@canvas.example.edu/api/v1/courses?bookmark=2>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?bookmark=2#section>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?bookmark=2#>; rel="next""#,
         ];
 
         for raw in cases {
@@ -620,15 +620,15 @@ mod tests {
     #[test]
     fn rejects_credential_query_parameters() {
         let cases = [
-            r#"<https://camino.instructure.com/api/v1/courses?access_token=abc>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?ACCESS%5FTOKEN=abc>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?api_key=abc>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?token=abc>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?Auth=abc>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?authorization=bearer>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?cookie=sid>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?signature=xyz>; rel="next""#,
-            r#"<https://camino.instructure.com/api/v1/courses?X-Amz-Signature=xyz>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?access_token=abc>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?ACCESS%5FTOKEN=abc>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?api_key=abc>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?token=abc>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?Auth=abc>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?authorization=bearer>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?cookie=sid>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?signature=xyz>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?X-Amz-Signature=xyz>; rel="next""#,
         ];
 
         for raw in cases {
@@ -641,9 +641,9 @@ mod tests {
     #[test]
     fn rejects_self_referential_cursor_including_reordered_query() {
         let req =
-            Url::parse("https://camino.instructure.com/api/v1/courses?page=1&per_page=32").unwrap();
+            Url::parse("https://canvas.example.edu/api/v1/courses?page=1&per_page=32").unwrap();
         let headers_same = make_headers(&[
-            r#"<https://camino.instructure.com/api/v1/courses?page=1&per_page=32>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?page=1&per_page=32>; rel="next""#,
         ]);
         assert_eq!(
             parse_link_headers(&headers_same, &base_url(), &req)
@@ -653,7 +653,7 @@ mod tests {
         );
 
         let headers_reordered = make_headers(&[
-            r#"<https://camino.instructure.com/api/v1/courses?per_page=32&page=1>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?per_page=32&page=1>; rel="next""#,
         ]);
         assert_eq!(
             parse_link_headers(&headers_reordered, &base_url(), &req)
@@ -668,7 +668,7 @@ mod tests {
         let path_prefix = "/api/v1/courses?bookmark=";
         let filler_len = limits::MAX_CURSOR_BYTES - path_prefix.len() + 1;
         let oversized = format!(
-            "<https://camino.instructure.com{path_prefix}{}>; rel=\"next\"",
+            "<https://canvas.example.edu{path_prefix}{}>; rel=\"next\"",
             "a".repeat(filler_len)
         );
         let headers = make_headers(&[&oversized]);
@@ -677,7 +677,7 @@ mod tests {
 
         let exact_filler = limits::MAX_CURSOR_BYTES - path_prefix.len();
         let exact = format!(
-            "<https://camino.instructure.com{path_prefix}{}>; rel=\"next\"",
+            "<https://canvas.example.edu{path_prefix}{}>; rel=\"next\"",
             "a".repeat(exact_filler)
         );
         let ok_headers = make_headers(&[&exact]);
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn missing_prev_is_none_and_query_param_avoids_substring_bug() {
         let headers = make_headers(&[
-            r#"<https://camino.instructure.com/api/v1/courses?per_page=10&page=5>; rel="next""#,
+            r#"<https://canvas.example.edu/api/v1/courses?per_page=10&page=5>; rel="next""#,
         ]);
         let links = parse_link_headers(&headers, &base_url(), &req_courses()).unwrap();
         assert!(links.prev.is_none());
@@ -701,14 +701,14 @@ mod tests {
     #[test]
     fn handles_malformed_segments_gracefully_without_panicking() {
         let unclosed_quote =
-            r#"<https://camino.instructure.com/api/v1/courses?a=1>; title="unterminated"#;
+            r#"<https://canvas.example.edu/api/v1/courses?a=1>; title="unterminated"#;
         assert!(parse_link_header_value(unclosed_quote).is_empty());
 
-        let unclosed_angle = r#"<https://camino.instructure.com/api/v1/courses?a=1"#;
+        let unclosed_angle = r#"<https://canvas.example.edu/api/v1/courses?a=1"#;
         assert!(parse_link_header_value(unclosed_angle).is_empty());
 
         let utf8_escaped =
-            r#"<https://camino.instructure.com/api/v1/courses?a=2>; title="caf\é"; rel="next""#;
+            r#"<https://canvas.example.edu/api/v1/courses?a=2>; title="caf\é"; rel="next""#;
         let parsed = parse_link_header_value(utf8_escaped);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].1, vec!["next"]);

@@ -1126,11 +1126,11 @@ mod tests {
         assert!(!cookie_dbg.contains("super-secret-cookie"));
         assert!(cookie_dbg.contains("redacted"));
 
-        let base = Url::parse("https://camino.instructure.com").unwrap();
+        let base = Url::parse("https://canvas.example.edu").unwrap();
         let client = CanvasClient::new(base, pat).unwrap();
         let client_dbg = format!("{client:?}");
         assert!(!client_dbg.contains("super-secret-pat-value"));
-        assert!(client_dbg.contains("https://camino.instructure.com"));
+        assert!(client_dbg.contains("https://canvas.example.edu"));
         assert!(client_dbg.contains("redacted"));
     }
 
@@ -1142,12 +1142,12 @@ mod tests {
         assert!(AuthHeader::session_cookie("").is_err());
         assert!(AuthHeader::session_cookie("bad\ncookie").is_err());
 
-        let base = Url::parse("https://camino.instructure.com").unwrap();
-        let same = Url::parse("https://camino.instructure.com:443/api/v1/courses").unwrap();
+        let base = Url::parse("https://canvas.example.edu").unwrap();
+        let same = Url::parse("https://canvas.example.edu:443/api/v1/courses").unwrap();
         let cross_host = Url::parse("https://evil.example.com/api/v1/courses").unwrap();
-        let downgrade = Url::parse("http://camino.instructure.com/api/v1/courses").unwrap();
-        let diff_port = Url::parse("https://camino.instructure.com:8443/api/v1/courses").unwrap();
-        let userinfo = Url::parse("https://camino.instructure.com@evil.example.com/x").unwrap();
+        let downgrade = Url::parse("http://canvas.example.edu/api/v1/courses").unwrap();
+        let diff_port = Url::parse("https://canvas.example.edu:8443/api/v1/courses").unwrap();
+        let userinfo = Url::parse("https://canvas.example.edu@evil.example.com/x").unwrap();
 
         let pat = AuthHeader::pat("tok123").unwrap();
         let mut h = HeaderMap::new();

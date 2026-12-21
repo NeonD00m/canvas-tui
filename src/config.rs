@@ -12,10 +12,10 @@ use serde::Deserialize;
 
 use crate::api::AuthHeader;
 
-pub const DEFAULT_BASE_URL: &str = "https://camino.instructure.com";
-
-const CONFIG_DIR_NAME: &str = "camino-tui";
+const CONFIG_DIR_NAME: &str = "canvas-tui";
+const LEGACY_CONFIG_DIR_NAME: &str = "camino-tui";
 const CONFIG_FILE_NAME: &str = "config.toml";
+const SESSION_FILE_NAME: &str = "session.json";
 
 const ENV_CONFIG: &str = "CANVAS_CONFIG";
 const ENV_BASE_URL: &str = "CANVAS_BASE_URL";
@@ -37,17 +37,19 @@ pub struct AppConfig {
     pub download_dir: Option<PathBuf>,
     pub download_dir_error: Option<String>,
     pub mouse: bool,
+    pub persist_session: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            base_url: DEFAULT_BASE_URL.to_owned(),
+            base_url: String::new(),
             auth_mode: AuthMode::Pat,
             auth: None,
             download_dir: None,
             download_dir_error: None,
             mouse: false,
+            persist_session: true,
         }
     }
 }
@@ -61,6 +63,7 @@ impl fmt::Debug for AppConfig {
             .field("download_dir", &self.download_dir)
             .field("download_dir_error", &self.download_dir_error)
             .field("mouse", &self.mouse)
+            .field("persist_session", &self.persist_session)
             .finish()
     }
 }
@@ -91,6 +94,7 @@ struct FileConfig {
     token: Option<String>,
     download_dir: Option<String>,
     mouse: Option<bool>,
+    persist_session: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -111,7 +115,19 @@ impl From<FileAuthMode> for AuthMode {
 
 /// Load configuration from process environment variables and standard config locations.
 pub fn load_config() -> anyhow::Result<AppConfig> {
-    let canvas_config = read_utf8_env(ENV_CONFIG)?;
+    load_config_with_override(None)
+}
+
+/// Load configuration, allowing an explicit CLI `--config <path>` override.
+pub fn load_config_with_override(explicit_config: Option<&Path>) -> anyhow::Result<AppConfig> {
+    let canvas_config = match explicit_config {
+        Some(p) => Some(
+            p.to_str()
+                .ok_or_else(|| anyhow!("--config path is not valid UTF-8"))?
+                .to_owned(),
+        ),
+        None => read_utf8_env(ENV_CONFIG)?,
+    };
     let canvas_base_url = read_utf8_env(ENV_BASE_URL)?;
     let canvas_token = read_utf8_env(ENV_TOKEN)?;
     let canvas_cookie = read_utf8_env(ENV_COOKIE)?;
@@ -130,6 +146,17 @@ pub fn load_config() -> anyhow::Result<AppConfig> {
     )
 }
 
+/// Default location for the route-only tab recovery snapshot (`session.json`).
+pub fn default_session_path() -> Option<PathBuf> {
+    dirs::home_dir()
+        .map(|h| {
+            h.join(".config")
+                .join(CONFIG_DIR_NAME)
+                .join(SESSION_FILE_NAME)
+        })
+        .or_else(|| dirs::config_dir().map(|c| c.join(CONFIG_DIR_NAME).join(SESSION_FILE_NAME)))
+}
+
 /// Pure testable config resolver that does not read or mutate process environment variables.
 pub fn resolve_config<F>(
     env_lookup: F,
@@ -144,9 +171,11 @@ where
 
     let raw_base_url = match env_lookup(ENV_BASE_URL) {
         Some(v) => v,
-        None => file_cfg
-            .base_url
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned()),
+        None => file_cfg.base_url.ok_or_else(|| {
+            anyhow!(
+                "missing Canvas base_url: set {ENV_BASE_URL} or add `base_url = \"https://your-school.instructure.com\"` to ~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME} (see docs/getting-started.md)"
+            )
+        })?,
     };
     let parsed_base = validate_base_url(&raw_base_url)?;
     let base_url = parsed_base.origin().ascii_serialization();
@@ -183,11 +212,12 @@ where
         download_dir,
         download_dir_error,
         mouse: file_cfg.mouse.unwrap_or(false),
+        persist_session: file_cfg.persist_session.unwrap_or(true),
     })
 }
 
-/// Validate a Canvas base URL: HTTPS origin only, no credentials/userinfo, no query,
-/// no fragment, and no path beyond `/`.
+/// Validate a Canvas base URL: HTTPS origin only (or HTTP on loopback for local demo/testing),
+/// no credentials/userinfo, no query, no fragment, and no path beyond `/`.
 pub fn validate_base_url(raw: &str) -> anyhow::Result<Url> {
     if raw.is_empty() || raw.chars().all(char::is_whitespace) {
         bail!("base_url must not be empty");
@@ -199,8 +229,12 @@ pub fn validate_base_url(raw: &str) -> anyhow::Result<Url> {
 
     let url = Url::parse(raw).map_err(|_| anyhow!("base_url is not a valid URL"))?;
 
-    if url.scheme() != "https" {
-        bail!("base_url must use https scheme");
+    let is_loopback = matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
+        bail!("base_url must use https scheme (http is allowed only for localhost demo/testing)");
     }
 
     if url.host_str().is_none() {
@@ -272,6 +306,25 @@ where
     let fallback = config_dir.map(|c| c.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
     if let Some(ref path) = fallback
         && primary.as_deref() != Some(path.as_path())
+        && let Some(cfg) = read_optional_config(path)?
+    {
+        return Ok(cfg);
+    }
+
+    // Backwards-compatible fallback for pre-rebrand `camino-tui/config.toml`.
+    let legacy_home = home_dir.map(|h| {
+        h.join(".config")
+            .join(LEGACY_CONFIG_DIR_NAME)
+            .join(CONFIG_FILE_NAME)
+    });
+    if let Some(ref path) = legacy_home
+        && let Some(cfg) = read_optional_config(path)?
+    {
+        return Ok(cfg);
+    }
+    let legacy_xdg = config_dir.map(|c| c.join(LEGACY_CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
+    if let Some(ref path) = legacy_xdg
+        && legacy_home.as_deref() != Some(path.as_path())
         && let Some(cfg) = read_optional_config(path)?
     {
         return Ok(cfg);
@@ -405,21 +458,48 @@ mod tests {
     }
 
     #[test]
-    fn default_camino_url_with_env_token_and_no_files() {
+    fn missing_base_url_fails_and_legacy_config_dir_falls_back() {
         let dl = TempDir::new().unwrap();
-        let cfg = resolve_config(
+        let err = resolve_config(
             env_map(&[(ENV_TOKEN, "tok-123")]),
             None,
             None,
             Some(dl.path().to_path_buf()),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("CANVAS_BASE_URL"));
 
-        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
-        assert_eq!(cfg.auth_mode, AuthMode::Pat);
-        assert!(matches!(cfg.auth, Some(AuthHeader::Bearer(ref hv)) if hv.is_sensitive()));
-        assert_eq!(cfg.download_dir.as_deref(), Some(dl.path()));
-        assert!(cfg.download_dir_error.is_none());
+        let cfg = resolve_config(
+            env_map(&[
+                (ENV_BASE_URL, "https://canvas.example.edu"),
+                (ENV_TOKEN, "tok-123"),
+            ]),
+            None,
+            None,
+            Some(dl.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://canvas.example.edu");
+        assert!(cfg.persist_session);
+        assert!(!cfg.mouse);
+
+        // Legacy `~/.config/camino-tui/config.toml` still loads when `canvas-tui` is absent.
+        let home = TempDir::new().unwrap();
+        let legacy_dir = home.path().join(".config").join(LEGACY_CONFIG_DIR_NAME);
+        write_config(
+            &legacy_dir,
+            "base_url = \"https://legacy.example.edu\"\ntoken = \"leg-tok\"\npersist_session = false\nmouse = true\n",
+        );
+        let leg_cfg = resolve_config(
+            env_map(&[]),
+            Some(home.path().to_path_buf()),
+            None,
+            Some(dl.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(leg_cfg.base_url, "https://legacy.example.edu");
+        assert!(!leg_cfg.persist_session);
+        assert!(leg_cfg.mouse);
     }
 
     #[test]
@@ -573,16 +653,16 @@ token = "file-tok"
         assert_eq!(cfg.base_url, "https://env.example.edu");
 
         let invalid = [
-            "http://camino.instructure.com",
-            "ftp://camino.instructure.com",
-            "https://user:pass@camino.instructure.com",
-            "https://@camino.instructure.com",
-            "https://camino.instructure.com?token=abc",
-            "https://camino.instructure.com?",
-            "https://camino.instructure.com#frag",
-            "https://camino.instructure.com#",
-            "https://camino.instructure.com/api/v1",
-            "https://camino.instructure.com//",
+            "http://canvas.example.edu",
+            "ftp://canvas.example.edu",
+            "https://user:pass@canvas.example.edu",
+            "https://@canvas.example.edu",
+            "https://canvas.example.edu?token=abc",
+            "https://canvas.example.edu?",
+            "https://canvas.example.edu#frag",
+            "https://canvas.example.edu#",
+            "https://canvas.example.edu/api/v1",
+            "https://canvas.example.edu//",
             "",
         ];
         for url in invalid {
@@ -592,9 +672,11 @@ token = "file-tok"
             );
         }
 
-        assert!(validate_base_url("https://camino.instructure.com").is_ok());
-        assert!(validate_base_url("https://camino.instructure.com/").is_ok());
-        assert!(validate_base_url("https://camino.instructure.com:8443/").is_ok());
+        assert!(validate_base_url("https://canvas.example.edu").is_ok());
+        assert!(validate_base_url("https://canvas.example.edu/").is_ok());
+        assert!(validate_base_url("https://canvas.example.edu:8443/").is_ok());
+        assert!(validate_base_url("http://127.0.0.1:7878").is_ok());
+        assert!(validate_base_url("http://localhost:7878/").is_ok());
     }
 
     #[test]
@@ -603,6 +685,7 @@ token = "file-tok"
         let path = write_config(
             dir.path(),
             r#"
+base_url = "https://canvas.example.edu"
 auth_mode = "pat"
 token = "file-secret-token"
 "#,
@@ -662,6 +745,7 @@ token = "file-secret-token"
         let path = write_config(
             dir.path(),
             r#"
+base_url = "https://canvas.example.edu"
 auth_mode = "session_cookie"
 "#,
         );
@@ -752,6 +836,7 @@ token = "should-not-be-here"
         let rel_path = write_config(
             dir.path(),
             r#"
+base_url = "https://canvas.example.edu"
 token = "tok"
 download_dir = "relative/downloads"
 "#,
@@ -768,7 +853,7 @@ download_dir = "relative/downloads"
         assert!(cfg_rel.require_download_dir().is_err());
 
         let missing_cfg = format!(
-            "token = \"tok\"\ndownload_dir = \"{}\"\n",
+            "base_url = \"https://canvas.example.edu\"\ntoken = \"tok\"\ndownload_dir = \"{}\"\n",
             missing.to_string_lossy().replace('\\', "\\\\")
         );
         let miss_path = write_config(dir.path(), &missing_cfg);

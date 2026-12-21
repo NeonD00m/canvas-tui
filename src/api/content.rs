@@ -73,7 +73,7 @@ impl CanvasClient {
     ///
     /// Fetch a page of modules for a course.
     ///
-    /// Canvas omits `state` on some courses (observed live on Camino Courses A & C),
+    /// Canvas omits `state` on some courses (when omitted by Canvas),
     /// which maps to `None` rather than `Some(ModuleState::Unknown)`.
     pub async fn modules(&self, course: Id, at: &PageAt) -> ApiResult<Page<ModuleRow>> {
         let path = format!("/api/v1/courses/{course}/modules");

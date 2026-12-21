@@ -1,0 +1,91 @@
+# Getting Started
+
+This guide walks you through installing `canvas-tui`, finding your school's Canvas URL, creating an API token, and launching the app.
+
+## 1. Install
+
+`canvas-tui` requires Rust `1.97` or newer.
+
+```bash
+git clone https://github.com/neonf/canvas-tui.git
+cd canvas-tui
+cargo install --path . --locked
+```
+
+Confirm installation:
+
+```bash
+canvas-tui --version
+```
+
+## 2. Find Your Canvas `base_url`
+
+Open your school's Canvas site in a browser and copy **only the HTTPS origin** (scheme + hostname, no path like `/courses` or `/api/v1`):
+
+| Example browser URL | Correct `base_url` |
+| --- | --- |
+| `https://canvas.instructure.com/courses/123` | `https://canvas.instructure.com` |
+| `https://camino.instructure.com/profile/settings` | `https://camino.instructure.com` |
+| `https://canvas.university.edu/` | `https://canvas.university.edu` |
+
+`canvas-tui` requires `base_url` explicitly so you never accidentally point a token at the wrong institution. (`http://` is only allowed on loopback hosts like `127.0.0.1` for running `examples/demo_server.rs`.)
+
+## 3. Generate a Personal Access Token (PAT)
+
+1. Sign in to your Canvas site in a browser.
+2. Go to **Account → Settings** (or `<base_url>/profile/settings`).
+3. Scroll to **Approved Integrations** and click **+ New Access Token**.
+4. Enter a purpose (e.g. `canvas-tui`), optionally set an expiration date, and click **Generate Token**.
+5. Copy the token immediately — Canvas only displays it once.
+
+> **Security:** Treat your PAT like your password. Do not commit it to git, paste it into issues, or share screenshots containing it.
+
+## 4. Create `config.toml`
+
+Create `~/.config/canvas-tui/config.toml` (on Windows: `%USERPROFILE%\.config\canvas-tui\config.toml`):
+
+```toml
+base_url = "https://your-school.instructure.com"
+auth_mode = "pat"
+token = "YOUR_PERSONAL_ACCESS_TOKEN"
+```
+
+Alternatively, omit `token` from the file and pass it through the `CANVAS_TOKEN` environment variable:
+
+```powershell
+# PowerShell
+$env:CANVAS_BASE_URL = "https://your-school.instructure.com"
+$env:CANVAS_TOKEN = "YOUR_PERSONAL_ACCESS_TOKEN"
+canvas-tui
+```
+
+```bash
+# Bash / zsh
+export CANVAS_BASE_URL="https://your-school.instructure.com"
+export CANVAS_TOKEN="YOUR_PERSONAL_ACCESS_TOKEN"
+canvas-tui
+```
+
+## 5. Alternative: Session Cookie Mode
+
+If your institution disables the **+ New Access Token** button under Account Settings, you can use `auth_mode = "session_cookie"` instead (only where permitted by your institution):
+
+```toml
+base_url = "https://your-school.instructure.com"
+auth_mode = "session_cookie"
+```
+
+Then explicitly pass the `Cookie` header value through the environment variable `CANVAS_COOKIE` (`token` is rejected in `config.toml` under `session_cookie` mode). `canvas-tui` never imports cookies from your browser automatically and never switches auth modes on `401`/`403`.
+
+## 6. First Launch
+
+```bash
+canvas-tui
+```
+
+- Press `c` to open **Courses**, then `f` for **Future** enrollments or `x` for **Past**.
+- Press `r` to reload the current view.
+- Press `Shift+O` from anywhere to open the current tab in your default web browser.
+- Press `q` or `Ctrl+C` to quit cleanly.
+
+If you want to try the app with fictional data first, see the **Try It Without Personal Data** section in [README.md](../README.md).

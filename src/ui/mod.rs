@@ -317,7 +317,7 @@ fn render_tabs(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let selected = app.active_tab_index().unwrap_or(0);
     let tabs = Tabs::new(titles)
         .block(Block::default().borders(Borders::ALL).title(format!(
-            " Camino TUI ({}/{}) ",
+            " Canvas TUI ({}/{}) ",
             app.tabs.len(),
             limits::MAX_TABS
         )))

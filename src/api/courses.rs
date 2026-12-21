@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_handles_camino_submission_announcement_and_unknown() {
+    async fn feed_handles_submission_announcement_and_unknown() {
         let body = serde_json::json!([
             {
                 "id": 1001,

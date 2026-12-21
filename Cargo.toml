@@ -1,8 +1,12 @@
 [package]
-name = "camino-tui"
+name = "canvas-tui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Minimal-RAM read-only terminal UI client for Canvas LMS"
+repository = "https://github.com/neonf/canvas-tui"
+keywords = ["canvas", "lms", "tui", "ratatui", "terminal"]
 publish = false
 
 [dependencies]

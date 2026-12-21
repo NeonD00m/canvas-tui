@@ -4,6 +4,7 @@ pub mod grades;
 pub mod load;
 pub mod navigation;
 pub mod reduce;
+pub mod session;
 
 use std::path::PathBuf;
 
@@ -131,7 +132,7 @@ impl AppState {
             transfer: TransferState::Idle,
             editor: None,
             status: None,
-            base_origin: crate::config::DEFAULT_BASE_URL.into(),
+            base_origin: Box::from(""),
             pane_metrics: [PaneMetrics::default(); 2],
             quit: false,
         }

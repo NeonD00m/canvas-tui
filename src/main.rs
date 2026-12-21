@@ -1,4 +1,5 @@
 mod api;
+mod cli;
 mod config;
 mod grade_calc;
 mod limits;
@@ -16,10 +17,13 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::client::CanvasClient;
 use crate::api::files::{DownloadOutcome, is_safe_to_open, open_saved_file};
-use crate::config::load_config;
+use crate::cli::{CliCommand, LaunchOptions, help_text, parse_args, version_string};
+use crate::config::{default_session_path, load_config_with_override};
 use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Identity};
 use crate::state::load::load_view;
+use crate::state::navigation::NavEntry;
 use crate::state::reduce::{Action, install_load_reply, reduce};
+use crate::state::session::{restore_session, save_session};
 use crate::state::{
     AppEffect, AppState, DownloadRequest, LoadReply, LoadRequest, Session, TransferIntent,
     TransferState,
@@ -33,17 +37,29 @@ struct TransferJob {
 }
 
 fn main() -> anyhow::Result<()> {
+    let launch = match parse_args(std::env::args_os().skip(1))? {
+        CliCommand::Version => {
+            println!("{}", version_string());
+            return Ok(());
+        }
+        CliCommand::Help => {
+            print!("{}", help_text());
+            return Ok(());
+        }
+        CliCommand::Run(opts) => opts,
+    };
+
     let runtime = Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_MAX_THREADS)
         .thread_stack_size(limits::BLOCKING_THREAD_STACK_BYTES)
         .build()?;
 
-    runtime.block_on(run())
+    runtime.block_on(run(launch))
 }
 
-async fn run() -> anyhow::Result<()> {
-    let cfg = load_config()?;
+async fn run(launch: LaunchOptions) -> anyhow::Result<()> {
+    let cfg = load_config_with_override(launch.config.as_deref())?;
     let base_url = config::validate_base_url(&cfg.base_url)?;
     let client = match cfg.auth {
         Some(auth) => Some(CanvasClient::new(base_url, auth)?),
@@ -53,6 +69,39 @@ async fn run() -> anyhow::Result<()> {
     let today = Local::now().date_naive();
     let mut app = AppState::new(today);
     app.base_origin = cfg.base_url.clone().into_boxed_str();
+    let session_path = if cfg.persist_session {
+        default_session_path()
+    } else {
+        None
+    };
+
+    // Never overwrite session.json on startup when launched without --recover.
+    let mut session_dirty = false;
+    if launch.recover {
+        match session_path.as_deref() {
+            Some(path) => match restore_session(&mut app, path, today) {
+                Ok(true) => {
+                    app.set_status(format!("Recovered {} tab(s)", app.tabs.len()));
+                }
+                Ok(false) => {
+                    app.set_status("No saved session found; started Dashboard");
+                }
+                Err(_) => {
+                    app.set_status("Saved session was invalid; started Dashboard");
+                }
+            },
+            None => {
+                app.set_status("Session recovery disabled or session path unavailable");
+            }
+        }
+    } else if let Some(route) = launch.initial_route {
+        let mut entry = NavEntry::new(route, today);
+        if let Some(scope) = launch.initial_course_scope {
+            entry.course_scope = scope;
+        }
+        app.tabs[0].current = entry;
+    }
+
     let mut identity_rx: Option<oneshot::Receiver<ApiResult<Identity>>> = None;
     let mut identity_job: Option<JoinHandle<()>> = None;
 
@@ -98,6 +147,10 @@ async fn run() -> anyhow::Result<()> {
             match rx.try_recv() {
                 Ok(Ok(id)) => {
                     identity_rx = None;
+                    if session_dirty && let Some(path) = session_path.as_deref() {
+                        let _ = save_session(&app, path);
+                    }
+
                     if let Some(handle) = identity_job.take() {
                         let _ = handle.await;
                     }
@@ -112,6 +165,10 @@ async fn run() -> anyhow::Result<()> {
                 }
                 Ok(Err(err)) => {
                     identity_rx = None;
+                    if session_dirty && let Some(path) = session_path.as_deref() {
+                        let _ = save_session(&app, path);
+                    }
+
                     if let Some(handle) = identity_job.take() {
                         let _ = handle.await;
                     }
@@ -224,7 +281,58 @@ async fn run() -> anyhow::Result<()> {
             };
 
             if let Some(action) = maybe_action {
+                let mutates_session = matches!(
+                    action,
+                    Action::NewTab
+                        | Action::CloseTab
+                        | Action::NextTab
+                        | Action::PrevTab
+                        | Action::SelectTab(_)
+                        | Action::Back
+                        | Action::Forward
+                        | Action::Navigate(_)
+                        | Action::NavigateCourseHomeOverride(_)
+                        | Action::SetCourseScope(_)
+                        | Action::SetDashboardLane(_)
+                        | Action::Activate
+                );
+                let prev_tabs_snapshot = if mutates_session && session_path.is_some() {
+                    Some((
+                        app.active,
+                        app.tabs
+                            .iter()
+                            .map(|t| {
+                                (
+                                    t.current.route.clone(),
+                                    t.current.course_scope,
+                                    t.current.dashboard_lane,
+                                    t.current.home_override,
+                                    t.current.expanded_module,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    None
+                };
                 let effect = reduce(&mut app, action, today);
+                if let Some((prev_active, prev_tabs)) = prev_tabs_snapshot {
+                    let changed = app.active != prev_active
+                        || app.tabs.len() != prev_tabs.len()
+                        || app.tabs.iter().zip(prev_tabs.iter()).any(|(t, p)| {
+                            t.current.route != p.0
+                                || t.current.course_scope != p.1
+                                || t.current.dashboard_lane != p.2
+                                || t.current.home_override != p.3
+                                || t.current.expanded_module != p.4
+                        });
+                    if changed && !app.quit {
+                        session_dirty = true;
+                        if let Some(path) = session_path.as_deref() {
+                            let _ = save_session(&app, path);
+                        }
+                    }
+                }
                 match effect {
                     AppEffect::Load(req) => {
                         if let Some(c) = &client {
@@ -307,6 +415,10 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         }
+    }
+
+    if session_dirty && let Some(path) = session_path.as_deref() {
+        let _ = save_session(&app, path);
     }
 
     if let Some(handle) = identity_job.take() {

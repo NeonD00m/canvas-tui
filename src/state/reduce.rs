@@ -1309,6 +1309,7 @@ mod tests {
     fn ready_doc_app(doc: TextDocument, route: Route, metrics: PaneMetrics) -> AppState {
         let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
         let mut app = AppState::new(day);
+        app.base_origin = "https://canvas.example.edu".into();
         app.tabs[0].current = NavEntry::new(route, day);
         app.pane_metrics = [metrics, PaneMetrics::default()];
         let ticket = app.next_ticket();
@@ -1359,19 +1360,19 @@ mod tests {
             html.push_str(&format!("<p>Paragraph {i}</p>"));
         }
         html.push_str(
-            r#"<p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=tok&amp;wrap=1">Homework</a></p>"#,
+            r#"<p><a href="https://canvas.example.edu/courses/101/files/5001?verifier=tok&amp;wrap=1">Homework</a></p>"#,
         );
         html.push_str(r#"<p><a href="https://docs.google.com/spreadsheets/d/abc">Sheet</a></p>"#);
         let doc = TextDocument::from_html_with_title_and_base(
             "HW",
             &html,
-            Some("https://camino.instructure.com"),
+            Some("https://canvas.example.edu"),
         )
         .unwrap();
         let mut app = ready_doc_app(
             doc,
             Route::Page {
-                course: Id(125607),
+                course: Id(101),
                 page: PageRef::Slug("hw".into()),
             },
             PaneMetrics {
@@ -1390,8 +1391,8 @@ mod tests {
                 file,
                 intent,
             } => {
-                assert_eq!(course, Id(125607));
-                assert_eq!(file, Id(11925498));
+                assert_eq!(course, Id(101));
+                assert_eq!(file, Id(5001));
                 assert_eq!(intent, TransferIntent::Open);
             }
             other => panic!("expected StartDownload(Open), got {other:?}"),
@@ -1407,7 +1408,7 @@ mod tests {
         match reduce(&mut app, Action::OpenSelectedLinkInBrowser, day) {
             AppEffect::OpenUrl(url) => assert_eq!(
                 url.as_ref(),
-                "https://camino.instructure.com/courses/125607/files/11925498"
+                "https://canvas.example.edu/courses/101/files/5001"
             ),
             other => panic!("expected OpenUrl, got {other:?}"),
         }
@@ -1428,7 +1429,7 @@ mod tests {
             AppEffect::OpenUrl(url) => {
                 assert_eq!(
                     url.as_ref(),
-                    "https://camino.instructure.com/courses/125607/pages/hw"
+                    "https://canvas.example.edu/courses/101/pages/hw"
                 )
             }
             other => panic!("expected route OpenUrl, got {other:?}"),

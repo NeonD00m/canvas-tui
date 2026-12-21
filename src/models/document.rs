@@ -1136,50 +1136,50 @@ mod tests {
     #[test]
     fn classifies_canvas_and_external_links_and_strips_verifier() {
         let html = r#"
-            <p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=secret&amp;wrap=1">Homework</a></p>
-            <p><a href="https://camino.instructure.com/courses/125607/files/11925498?verifier=secret&amp;wrap=1"></a></p>
-            <p><a href="https://camino.instructure.com/courses/120885/assignments/1080844"><strong>Practicum 1</strong></a></p>
-            <p><a href="https://camino.instructure.com/courses/125607/pages/week-one">Week One</a></p>
-            <p><a href="https://camino.instructure.com/courses/125607/discussion_topics/42">Notice</a></p>
+            <p><a href="https://canvas.example.edu/courses/101/files/5001?verifier=secret&amp;wrap=1">Homework</a></p>
+            <p><a href="https://canvas.example.edu/courses/101/files/5001?verifier=secret&amp;wrap=1"></a></p>
+            <p><a href="https://canvas.example.edu/courses/102/assignments/901"><strong>Practicum 1</strong></a></p>
+            <p><a href="https://canvas.example.edu/courses/101/pages/week-one">Week One</a></p>
+            <p><a href="https://canvas.example.edu/courses/101/discussion_topics/42">Notice</a></p>
             <p><a href="https://docs.google.com/spreadsheets/d/abc">Sheet</a></p>
             <p><a href="javascript:alert(1)">Bad</a></p>
         "#;
         let doc = TextDocument::from_html_with_title_and_base(
             "Links",
             html,
-            Some("https://camino.instructure.com"),
+            Some("https://canvas.example.edu"),
         )
         .unwrap();
         assert_eq!(doc.links.len(), 5);
         assert_eq!(
             doc.links[0].target,
             DocLinkTarget::CanvasFile {
-                course: Id(125607),
-                file: Id(11925498),
+                course: Id(101),
+                file: Id(5001),
             }
         );
         assert_eq!(
-            link_canonical_url(&doc.links[0].target, "https://camino.instructure.com").as_deref(),
-            Some("https://camino.instructure.com/courses/125607/files/11925498")
+            link_canonical_url(&doc.links[0].target, "https://canvas.example.edu").as_deref(),
+            Some("https://canvas.example.edu/courses/101/files/5001")
         );
         assert_eq!(
             doc.links[1].target,
             DocLinkTarget::CanvasAssignment {
-                course: Id(120885),
-                assignment: Id(1080844),
+                course: Id(102),
+                assignment: Id(901),
             }
         );
         assert_eq!(
             doc.links[2].target,
             DocLinkTarget::CanvasPage {
-                course: Id(125607),
+                course: Id(101),
                 page: PageRef::Slug("week-one".into()),
             }
         );
         assert_eq!(
             doc.links[3].target,
             DocLinkTarget::CanvasAnnouncement {
-                course: Id(125607),
+                course: Id(101),
                 topic: Id(42),
             }
         );
@@ -1193,12 +1193,12 @@ mod tests {
         assert_eq!(
             route_canonical_url(
                 &Route::Assignment {
-                    course: Id(120885),
-                    assignment: Id(1080844),
+                    course: Id(102),
+                    assignment: Id(901),
                 },
-                "https://camino.instructure.com"
+                "https://canvas.example.edu"
             ),
-            "https://camino.instructure.com/courses/120885/assignments/1080844"
+            "https://canvas.example.edu/courses/102/assignments/901"
         );
     }
 }
