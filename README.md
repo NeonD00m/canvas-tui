@@ -24,17 +24,11 @@ A fast, minimal-RAM, read-only terminal UI client for **Canvas LMS**, built in R
 
 ## Quick Start
 
-### 1. Prerequisites
-- Rust `1.97+` (`cargo` and `rustc`)
+### 1. Install
 
-### 2. Install from source
-```bash
-git clone https://github.com/neonf/canvas-tui.git
-cd canvas-tui
-cargo install --path . --locked
-```
+Download a Windows, Linux, or macOS archive from [GitHub Releases](https://github.com/NeonD00m/canvas-tui/releases), or build from source with Rust 1.97 or newer. [Installation instructions](docs/getting-started.md#1-install)
 
-### 3. Configure `base_url` and your Canvas token
+### 2. Configure `base_url` and your Canvas token
 Create `~/.config/canvas-tui/config.toml` (Windows: `%USERPROFILE%\.config\canvas-tui\config.toml`):
 
 ```toml
@@ -54,7 +48,7 @@ token = "YOUR_PERSONAL_ACCESS_TOKEN"
 > **Tip:** Prefer keeping your token in an environment variable (`CANVAS_TOKEN`) instead of disk, and make sure `base_url` matches the exact Canvas origin you see in your browser (e.g., `https://canvas.instructure.com` or `https://camino.instructure.com`).
 > If your school disables manual PATs, see [Getting Started](docs/getting-started.md#alternative-session-cookie-mode) for `session_cookie` mode.
 
-### 4. Run
+### 3. Run
 ```bash
 canvas-tui                  # Open Dashboard
 canvas-tui --recover        # Reopen your last saved tabs (-r)
