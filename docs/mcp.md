@@ -55,7 +55,7 @@ The Planner tool echoes the requested window, which includes `start` and exclude
 
 Grade details include the score, Canvas grade label, posting timestamp, and attempt when available. An unavailable score and a posted zero are distinct. `grade_matches_current_submission` can indicate a grade for an earlier attempt. Canvas can show feedback before posting a score, and instructors can hide totals or rubric points.
 
-Feedback can include comment text and rubric criteria, ratings, points, and comments. Check `comments_truncated` and `rubric_truncated` for limits on the returned text or entries. Open `assignment_url` in Canvas for attachments and document annotations.
+Feedback includes the submission and rubric comments Canvas returns, even when a grade is unposted. Rubric points require a posted grade and permission to view points. Check `comments_truncated` for shortened or omitted submission comments and `rubric_truncated` for shortened criterion descriptions, rating descriptions, or rubric comments, or omitted rubric entries. Open `assignment_url` in Canvas for attachments and document annotations.
 
 ## Try with fictional data
 
