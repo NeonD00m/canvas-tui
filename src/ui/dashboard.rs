@@ -456,6 +456,7 @@ mod tests {
             },
             title: title.into(),
             due_at,
+            #[cfg(feature = "mcp")]
             date_is_fallback: false,
             status: status.into(),
         }

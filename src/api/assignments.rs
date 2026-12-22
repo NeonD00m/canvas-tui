@@ -225,6 +225,7 @@ struct AssignmentDetailDto {
 
 impl AssignmentDetailDto {
     fn into_model(self) -> AssignmentDetail {
+        #[cfg(feature = "mcp")]
         let description_truncated = self
             .description
             .as_ref()
@@ -258,6 +259,7 @@ impl AssignmentDetailDto {
                 .name
                 .unwrap_or_else(|| Box::from("Untitled Assignment")),
             description_html,
+            #[cfg(feature = "mcp")]
             description_truncated,
             due_at: self.due_at,
             lock_at: self.lock_at,

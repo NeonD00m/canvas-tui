@@ -13,6 +13,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+For changes to MCP, also run the Cargo checks with `--features mcp`. The stdio integration test runs in the feature-enabled test suite. [MCP development checks](docs/mcp.md#development-checks)
+
 Try changes interactively against the fictional demo server:
 
 ```bash

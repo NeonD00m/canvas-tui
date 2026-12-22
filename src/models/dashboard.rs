@@ -28,6 +28,7 @@ pub struct TimelineRow {
     pub title: Box<str>,
     pub due_at: Option<DateTime<Utc>>,
     /// The displayed date is a Planner or To Do date, rather than an assignment deadline.
+    #[cfg(feature = "mcp")]
     pub date_is_fallback: bool,
     pub status: Box<str>,
 }
