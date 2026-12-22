@@ -71,6 +71,7 @@ pub struct AssignmentDetail {
     pub assignment_group_id: Option<Id>,
     pub name: Box<str>,
     pub description_html: Option<Box<str>>,
+    #[cfg(feature = "mcp")]
     pub description_truncated: bool,
     pub due_at: Option<DateTime<Utc>>,
     pub lock_at: Option<DateTime<Utc>>,

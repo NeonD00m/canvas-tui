@@ -18,7 +18,7 @@ I reviewed the signed-in Dashboard, Courses, two course landing pages, Modules, 
 
 ## Read-only MCP server
 
-`canvas-tui mcp` dispatches before terminal initialization and uses one `CanvasClient` with the existing config, authentication, and HTTP limits. The MCP host starts it as a local subprocess. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error.
+The `mcp` Cargo feature is off by default to keep the standard terminal build's memory footprint independent of the SDK. When enabled, `canvas-tui mcp` dispatches before terminal initialization and uses one `CanvasClient` with the existing config, authentication, and HTTP limits. The MCP host starts it as a local subprocess. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error.
 
 The tool layer reads coursework and resolves the Canvas identity for grades and feedback. It returns bounded projections of Canvas data and keeps validated pagination cursors in the process. Grade totals require a matching student enrollment, and assignment scores and rubric feedback follow Canvas visibility settings. See the [MCP guide](mcp.md) for setup and the tool reference.
 

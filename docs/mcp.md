@@ -4,10 +4,28 @@ Use `canvas-tui mcp` to look up Canvas courses, deadlines, assignment instructio
 
 Tool results, including private grades and feedback, go to the configured host and may enter your conversation. Use a host you trust with your Canvas data.
 
+## Build with MCP support
+
+MCP is an optional Cargo feature. Build from the repository checkout to get a separate executable for your MCP host.
+
+```sh
+cargo build --locked --release --features mcp
+```
+
+Point the host at the absolute path to `target/release/canvas-tui` (`canvas-tui.exe` on Windows) to keep using your existing TUI installation. If you build both variants in the same checkout, add `--target-dir target/mcp` to put the MCP executable under `target/mcp/release`.
+
+Use Cargo to install the MCP build under its bin directory.
+
+```sh
+cargo install --locked --path . --features mcp
+```
+
+The `--help` output lists `mcp` and its feature requirement. Invoking `mcp` on the default build prints `MCP support is disabled in this build. Rebuild canvas-tui with --features mcp.`
+
 ## Register with Codex
 
-1. [Install Canvas TUI and configure your Canvas account](getting-started.md). The MCP server uses the same Canvas origin and credential settings as the terminal app.
-2. Register the server from a shell that can find `canvas-tui`.
+1. [Configure your Canvas account](getting-started.md#2-find-your-canvas-base_url). The MCP server uses the same Canvas origin and credential settings as the terminal app.
+2. Register the MCP-enabled executable by its absolute path, or use the following if the MCP build is the `canvas-tui` on your shell's `PATH`.
 
    ```sh
    codex mcp add canvas -- canvas-tui mcp
@@ -16,11 +34,11 @@ Tool results, including private grades and feedback, go to the configured host a
 
 3. Open a new Codex session and use `/mcp` to check that the tools loaded. Try asking, “What assignments are due this week?” or “Show my posted grades in Biology and the feedback for Lab 3.”
 
-If Codex has a different `PATH`, set `command` to the full executable path in `~/.codex/config.toml`. On Windows, TOML accepts forward slashes in paths.
+To register by absolute path, add the following to `~/.codex/config.toml`. On Windows, TOML accepts forward slashes in paths.
 
 ```toml
 [mcp_servers.canvas]
-command = "C:/Tools/canvas-tui/canvas-tui.exe"
+command = "C:/path/to/canvas-tui/target/release/canvas-tui.exe"
 args = ["mcp"]
 ```
 
@@ -52,7 +70,7 @@ Feedback can include comment text and rubric criteria, ratings, points, and comm
 From the repository checkout, build the executable and start the demo Canvas server.
 
 ```sh
-cargo build --locked
+cargo build --locked --features mcp
 cargo run --locked --example demo_server
 ```
 
@@ -73,3 +91,14 @@ args = ["mcp", "--config", "C:/path/to/canvas-demo.toml"]
 ```
 
 Open a new Codex session, check `/mcp`, and ask the `canvas_demo` server to list courses, show posted grades for course `101`, or look up feedback on assignment `901` in that course. See [MCP troubleshooting](troubleshooting.md#mcp-server-fails-to-start-or-tools-are-missing) if the tools fail to load.
+
+## Development checks
+
+Run both test configurations to check the standard app and the MCP server. [Standard development checks](../CONTRIBUTING.md#development-checks)
+
+```sh
+cargo test --locked
+cargo check --locked --all-targets --features mcp
+cargo clippy --locked --all-targets --features mcp -- -D warnings
+cargo test --locked --features mcp
+```

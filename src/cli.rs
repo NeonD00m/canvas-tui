@@ -205,7 +205,7 @@ SUBCOMMANDS:
   grades <course_id>                  Open on Course Grades / What-If calculator
   files <course_id>                   Open on Course Files
   assignment <course_id> <asgn_id>    Open on an Assignment
-  mcp                                 Serve read-only tools over standard input/output
+  mcp                                 Serve read-only tools (requires the mcp Cargo feature)
 
 CONFIG:
   ~/.config/canvas-tui/config.toml (or CANVAS_CONFIG / CANVAS_BASE_URL / CANVAS_TOKEN)

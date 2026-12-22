@@ -85,6 +85,7 @@ impl CanvasClient {
                 target,
                 title: sanitize_bounded(raw_title, limits::MAX_TITLE_BYTES),
                 due_at,
+                #[cfg(feature = "mcp")]
                 date_is_fallback: plannable.due_at.is_none() && due_at.is_some(),
                 status: sanitize_bounded(status, limits::MAX_TITLE_BYTES),
             });
@@ -173,6 +174,7 @@ impl CanvasClient {
                 target,
                 title,
                 due_at,
+                #[cfg(feature = "mcp")]
                 date_is_fallback: false,
                 status,
             });

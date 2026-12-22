@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod grade_calc;
 mod limits;
+#[cfg(feature = "mcp")]
 mod mcp;
 mod models;
 mod state;
@@ -58,7 +59,12 @@ fn main() -> anyhow::Result<()> {
 
     runtime.block_on(async {
         match command {
+            #[cfg(feature = "mcp")]
             CliCommand::Mcp { config } => mcp::run(config.as_deref()).await,
+            #[cfg(not(feature = "mcp"))]
+            CliCommand::Mcp { .. } => anyhow::bail!(
+                "MCP support is disabled in this build. Rebuild canvas-tui with --features mcp."
+            ),
             CliCommand::Run(launch) => run(launch).await,
             CliCommand::Version | CliCommand::Help => unreachable!(),
         }
