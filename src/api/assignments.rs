@@ -16,6 +16,7 @@ use crate::models::assignment::{
 };
 use crate::models::common::{
     ApiError, ApiErrorKind, ApiResult, Id, Page, bounded_sanitized_multiline,
+    bounded_sanitized_with_truncation,
 };
 use crate::state::navigation::PageAt;
 
@@ -286,8 +287,8 @@ struct RubricSettingsDto {
 struct RubricCriterionDto {
     #[serde(default, deserialize_with = "deserialize_opt_string_id")]
     id: Option<Box<str>>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_bounded")]
-    description: Option<Box<str>>,
+    #[serde(default)]
+    description: Option<RubricDescription>,
     #[serde(default, deserialize_with = "deserialize_opt_rubric_text")]
     long_description: Option<Box<str>>,
     #[serde(default, deserialize_with = "deserialize_opt_f64")]
@@ -302,7 +303,10 @@ impl RubricCriterionDto {
     fn into_model(self) -> RubricCriterion {
         RubricCriterion {
             id: self.id.unwrap_or_else(|| Box::from("")),
-            description: self.description.unwrap_or_else(|| Box::from("")),
+            description: self
+                .description
+                .map(|description| description.text)
+                .unwrap_or_else(|| Box::from("")),
             long_description: self.long_description,
             points: self.points,
             criterion_use_range: self.criterion_use_range,
@@ -320,8 +324,8 @@ impl RubricCriterionDto {
 struct RubricRatingDto {
     #[serde(default, deserialize_with = "deserialize_opt_string_id")]
     id: Option<Box<str>>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_bounded")]
-    description: Option<Box<str>>,
+    #[serde(default)]
+    description: Option<RubricDescription>,
     #[serde(default, deserialize_with = "deserialize_opt_rubric_text")]
     long_description: Option<Box<str>>,
     #[serde(default, deserialize_with = "deserialize_opt_f64")]
@@ -332,10 +336,26 @@ impl RubricRatingDto {
     fn into_model(self) -> RubricRating {
         RubricRating {
             id: self.id.unwrap_or_else(|| Box::from("")),
-            description: self.description.unwrap_or_else(|| Box::from("")),
+            description: self
+                .description
+                .map(|description| description.text)
+                .unwrap_or_else(|| Box::from("")),
             long_description: self.long_description,
             points: self.points,
         }
+    }
+}
+
+struct RubricDescription {
+    text: Box<str>,
+    truncated: bool,
+}
+
+impl<'de> Deserialize<'de> for RubricDescription {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let (text, truncated) = bounded_sanitized_with_truncation(&raw, limits::MAX_TITLE_BYTES);
+        Ok(Self { text, truncated })
     }
 }
 
@@ -554,44 +574,47 @@ impl McpSubmissionFeedbackDto {
             visible
         });
 
-        let hide_points = restricted
+        // Canvas decides which rubric feedback the student can read. A missing posting time
+        // still prevents MCP from reporting grade points.
+        let hide_points = grade.posted_at.is_none()
+            || restricted
             || detail
                 .rubric_settings
                 .is_some_and(|settings| settings.hide_points);
         let mut rubric_truncated = false;
-        let rubric = self
-            .rubric_assessment
-            .filter(|_| grade.posted_at.is_some())
-            .map(|rubric| {
-                rubric_truncated =
-                    rubric.comments_truncated || rubric.entries.len() > MAX_MCP_FEEDBACK_ITEMS;
-                rubric
-                    .entries
-                    .into_iter()
-                    .take(MAX_MCP_FEEDBACK_ITEMS)
-                    .map(|entry| {
-                        let criterion = detail.rubric.iter().flatten().find(|criterion| {
-                            criterion.id.as_deref() == Some(entry.criterion_id.as_ref())
-                        });
-                        let rating = criterion.and_then(|criterion| {
-                            let id = entry.rating_id.as_deref()?;
-                            criterion
-                                .ratings
-                                .iter()
-                                .flatten()
-                                .find(|rating| rating.id.as_deref() == Some(id))
-                        });
-                        McpRubricFeedback {
-                            criterion_id: entry.criterion_id,
-                            criterion: criterion
-                                .and_then(|criterion| criterion.description.clone()),
-                            rating: rating.and_then(|rating| rating.description.clone()),
-                            points: if hide_points { None } else { entry.points },
-                            comment: entry.comments,
-                        }
-                    })
-                    .collect()
-            });
+        let rubric = self.rubric_assessment.map(|rubric| {
+            rubric_truncated =
+                rubric.comments_truncated || rubric.entries.len() > MAX_MCP_FEEDBACK_ITEMS;
+            rubric
+                .entries
+                .into_iter()
+                .take(MAX_MCP_FEEDBACK_ITEMS)
+                .map(|entry| {
+                    let criterion = detail.rubric.iter().flatten().find(|criterion| {
+                        criterion.id.as_deref() == Some(entry.criterion_id.as_ref())
+                    });
+                    let rating = criterion.and_then(|criterion| {
+                        let id = entry.rating_id.as_deref()?;
+                        criterion
+                            .ratings
+                            .iter()
+                            .flatten()
+                            .find(|rating| rating.id.as_deref() == Some(id))
+                    });
+                    let criterion = criterion.and_then(|criterion| criterion.description.as_ref());
+                    let rating = rating.and_then(|rating| rating.description.as_ref());
+                    rubric_truncated |= criterion.is_some_and(|description| description.truncated)
+                        || rating.is_some_and(|description| description.truncated);
+                    McpRubricFeedback {
+                        criterion_id: entry.criterion_id,
+                        criterion: criterion.map(|description| description.text.clone()),
+                        rating: rating.map(|description| description.text.clone()),
+                        points: if hide_points { None } else { entry.points },
+                        comment: entry.comments,
+                    }
+                })
+                .collect()
+        });
 
         Ok(McpAssignmentFeedback {
             title: detail
@@ -683,8 +706,10 @@ where
                     continue;
                 };
                 let comments = value.comments.map(|text| {
-                    comments_truncated |= text.len() > MAX_RUBRIC_TEXT_BYTES;
-                    sanitize_bounded(&text, MAX_RUBRIC_TEXT_BYTES)
+                    let (text, truncated) =
+                        bounded_sanitized_with_truncation(&text, MAX_RUBRIC_TEXT_BYTES);
+                    comments_truncated |= truncated;
+                    text
                 });
                 entries.push(RubricAssessment {
                     criterion_id: sanitize_bounded(&key, limits::MAX_SLUG_BYTES),
@@ -1080,6 +1105,78 @@ mod tests {
         let empty = client.self_submission(Id(7), Id(2), Id(99)).await.unwrap();
         assert_eq!(empty.history, Some(vec![]));
         assert!(empty.rubric_assessment.is_empty());
+    }
+
+    #[test]
+    fn feedback_keeps_canvas_rubric_comments_when_grade_is_unposted() {
+        let detail = serde_json::from_value(serde_json::json!({
+            "id": 17,
+            "rubric": [{"id": "analysis", "description": "Analysis"}],
+        }))
+        .unwrap();
+        let feedback: McpSubmissionFeedbackDto = serde_json::from_value(serde_json::json!({
+            "user_id": 99,
+            "score": 9,
+            "grade": "9",
+            "posted_at": null,
+            "rubric_assessment": {"analysis": {"points": 9, "comments": "Explain the result."}},
+        }))
+        .unwrap();
+
+        let output = feedback.into_feedback(detail, Id(99), false).unwrap();
+        assert_eq!(output.grade.score, None);
+        assert_eq!(output.grade.grade, None);
+        assert!(!output.rubric_truncated);
+        let rubric = output.rubric.unwrap();
+        assert_eq!(rubric[0].points, None);
+        assert_eq!(rubric[0].comment.as_deref(), Some("Explain the result."));
+    }
+
+    #[test]
+    fn feedback_flags_truncation_in_returned_criterion_and_rating_descriptions() {
+        let prefix = "a".repeat(limits::MAX_TITLE_BYTES - 1);
+        let too_long = format!("{prefix}é");
+        let fits_after_sanitizing = format!("{prefix}a\0");
+        let cases = [
+            (too_long.as_str(), "Rating", prefix.as_str(), "Rating", true),
+            (
+                "Criterion",
+                too_long.as_str(),
+                "Criterion",
+                prefix.as_str(),
+                true,
+            ),
+            (
+                fits_after_sanitizing.as_str(),
+                "Rating",
+                &fits_after_sanitizing[..limits::MAX_TITLE_BYTES],
+                "Rating",
+                false,
+            ),
+        ];
+        for (criterion, rating, expected_criterion, expected_rating, truncated) in cases {
+            let detail = serde_json::from_value(serde_json::json!({
+                "id": 17,
+                "rubric": [{"id": "analysis", "description": criterion, "ratings": [
+                    {"id": "chosen", "description": rating},
+                    {"id": "unused", "description": too_long},
+                ]}],
+            }))
+            .unwrap();
+            let feedback: McpSubmissionFeedbackDto = serde_json::from_value(serde_json::json!({
+                "user_id": 99,
+                "posted_at": "2026-12-20T18:00:00Z",
+                "rubric_assessment": {"analysis": {"rating_id": "chosen", "points": 0}},
+            }))
+            .unwrap();
+
+            let output = feedback.into_feedback(detail, Id(99), false).unwrap();
+            assert_eq!(output.rubric_truncated, truncated);
+            let rubric = output.rubric.unwrap();
+            assert_eq!(rubric[0].criterion.as_deref(), Some(expected_criterion));
+            assert_eq!(rubric[0].rating.as_deref(), Some(expected_rating));
+            assert_eq!(rubric[0].points, Some(0.0));
+        }
     }
 
     #[test]

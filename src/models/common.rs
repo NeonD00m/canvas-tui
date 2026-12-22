@@ -133,15 +133,20 @@ pub struct TimelineRange {
 
 /// Strip terminal control characters and truncate cleanly to `max_bytes` on a UTF-8 char boundary.
 pub fn bounded_sanitized(input: &str, max_bytes: usize) -> Box<str> {
+    bounded_sanitized_with_truncation(input, max_bytes).0
+}
+
+/// Sanitize text and report whether the byte limit cut off any sanitized characters.
+pub fn bounded_sanitized_with_truncation(input: &str, max_bytes: usize) -> (Box<str>, bool) {
     bounded_sanitized_impl(input, max_bytes, false)
 }
 
 /// Variant for multi-line document text that preserves `\n`.
 pub fn bounded_sanitized_multiline(input: &str, max_bytes: usize) -> Box<str> {
-    bounded_sanitized_impl(input, max_bytes, true)
+    bounded_sanitized_impl(input, max_bytes, true).0
 }
 
-fn bounded_sanitized_impl(input: &str, max_bytes: usize, keep_newlines: bool) -> Box<str> {
+fn bounded_sanitized_impl(input: &str, max_bytes: usize, keep_newlines: bool) -> (Box<str>, bool) {
     let mut out = String::with_capacity(input.len().min(max_bytes));
     let mut used = 0usize;
     for ch in input.chars() {
@@ -158,10 +163,10 @@ fn bounded_sanitized_impl(input: &str, max_bytes: usize, keep_newlines: bool) ->
         };
         let len = emit.len_utf8();
         if used + len > max_bytes {
-            break;
+            return (out.into_boxed_str(), true);
         }
         out.push(emit);
         used += len;
     }
-    out.into_boxed_str()
+    (out.into_boxed_str(), false)
 }
