@@ -19,23 +19,36 @@ const FIXTURE_TOKEN: &str = "synthetic-stdio-token";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
+fn discovery_probe_falls_back_to_initialize_on_the_same_subprocess() {
+    let fixture = CanvasFixture::start();
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = McpProcess::start(directory.path(), fixture.address);
+
+    let probe = server.request("server/discover", json!({}));
+    assert_eq!(probe["error"]["code"], -32601, "{probe}");
+    assert!(probe.get("result").is_none(), "{probe}");
+
+    server.initialize();
+    let listed = server.request("tools/list", json!({}));
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["name"] == "list_courses" })
+    );
+    let courses = server.call("list_courses", json!({}));
+    assert_eq!(courses["items"][0]["course_id"], "101");
+    server.finish();
+}
+
+#[test]
 fn serves_coursework_grades_and_feedback_over_stdio() {
     let fixture = CanvasFixture::start();
     let directory = tempfile::tempdir().unwrap();
     let mut server = McpProcess::start(directory.path(), fixture.address);
 
-    let initialize = server.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "canvas-stdio-test", "version": "1.0.0"}
-        }),
-    );
-    assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(initialize["result"]["serverInfo"]["name"], "canvas-tui");
-    assert!(initialize["result"]["capabilities"]["tools"].is_object());
-    server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    server.initialize();
 
     let listed = server.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
@@ -234,6 +247,21 @@ impl McpProcess {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{message}").unwrap();
         stdin.flush().unwrap();
+    }
+
+    fn initialize(&mut self) {
+        let initialize = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "canvas-stdio-test", "version": "1.0.0"}
+            }),
+        );
+        assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(initialize["result"]["serverInfo"]["name"], "canvas-tui");
+        assert!(initialize["result"]["capabilities"]["tools"].is_object());
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {

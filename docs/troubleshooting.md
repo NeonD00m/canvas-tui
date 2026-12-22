@@ -46,6 +46,7 @@ Close any running `canvas-tui.exe` window before running `cargo install --path .
 - Update the executable if `--help` lacks the `mcp` subcommand. If the diagnostic says MCP support is disabled, point the host at a standard installation. [Installation instructions](mcp.md#install-canvas-tui)
 - Read the host's server diagnostics. A missing origin or credential usually means the host did not receive the environment you set in your shell. Use the `env_vars` setting or pass an absolute Canvas config path in `args`.
 - If the process waits when launched by hand, test through the host. The `mcp` command expects requests through standard input. See [MCP setup](mcp.md#register-with-codex).
+- If Antigravity reports `server/discover` followed by `EOF`, update the executable in its server configuration to a build that handles the discovery probe. [Antigravity setup](mcp.md#register-with-antigravity)
 
 ## Grades or feedback are missing in MCP
 

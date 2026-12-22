@@ -38,6 +38,10 @@ To select a separate Canvas config, use `args = ["mcp", "--config", "C:/path/to/
 
 For another local MCP host, use the same executable, arguments, and environment forwarding in its stdio configuration.
 
+## Register with Antigravity
+
+Add a local stdio server with the absolute path to `canvas-tui` as `command` and `["mcp"]` as `args`. To use a specific Canvas config file, set `args` to `["mcp", "--config", "C:/path/to/canvas.toml"]`. The server answers Antigravity's discovery probe so the client can continue with the regular MCP handshake. [Antigravity MCP setup](https://antigravity.google/docs/mcp/)
+
 ## Tools
 
 Pass course and assignment IDs as decimal strings, such as `"101"`. A paged result contains `items` and `next_cursor`. Pass `next_cursor` back as `cursor` with the same tool and filters for the next page. A null cursor marks the end. Cursors belong to the current server process.
@@ -86,7 +90,7 @@ Open a new Codex session, check `/mcp`, and ask the `canvas_demo` server to list
 
 ## Development checks
 
-The default test suite includes the MCP subprocess test. Use the second command to check the TUI-only build. [Standard development checks](../CONTRIBUTING.md#development-checks)
+The default test suite exercises direct MCP initialization and the Antigravity discovery fallback against a fictional Canvas server. The release check workflow runs these tests on its platform matrix. To run only the MCP subprocess tests locally, use `cargo test --locked --test mcp_stdio`. Use the second command below to check the TUI-only build. [Standard development checks](../CONTRIBUTING.md#development-checks)
 
 ```sh
 cargo test --locked

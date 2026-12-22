@@ -17,6 +17,7 @@ use crate::models::dashboard::TimelineTarget;
 use crate::models::document::{TextDocument, route_canonical_url};
 use crate::state::navigation::{PageAt, Route};
 
+mod transport;
 mod types;
 use types::{
     Assignment, AssignmentItem, AssignmentKey, CourseItem, CoursePage, Feedback, GradeItem, Grades,
@@ -35,7 +36,7 @@ pub async fn run(config: Option<&Path>) -> anyhow::Result<()> {
         .context("Canvas MCP requires a configured Canvas credential")?;
     let server = CanvasMcp::new(CanvasClient::new(base, auth)?, config.base_url);
     let service = server
-        .serve(rmcp::transport::stdio())
+        .serve(transport::stdio())
         .await
         .context("Canvas MCP initialization failed")?;
     service
