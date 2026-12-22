@@ -80,7 +80,7 @@ canvas-tui [OPTIONS] [SUBCOMMAND]
 
 ### MCP Server
 
-In a build with the optional `mcp` Cargo feature, `canvas-tui mcp [--config <PATH>]` starts the local stdio server used by MCP hosts. It uses the Canvas config and credential precedence above. Terminal settings such as `mouse`, `download_dir`, and `persist_session` apply to the interactive app. See [MCP setup](mcp.md) for build commands, client configuration, and the tool reference.
+The standard installation includes `canvas-tui mcp [--config <PATH>]`, the local stdio server used by MCP hosts. It uses the same Canvas config and credential precedence. Terminal settings such as `mouse`, `download_dir`, and `persist_session` apply to the interactive app. See [MCP setup](mcp.md) for client configuration and the tool reference.
 
 ## How Session Recovery Works
 

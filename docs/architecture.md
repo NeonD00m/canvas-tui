@@ -18,9 +18,11 @@ I reviewed the signed-in Dashboard, Courses, two course landing pages, Modules, 
 
 ## Read-only MCP server
 
-The `mcp` Cargo feature is off by default to keep the standard terminal build's memory footprint independent of the SDK. When enabled, `canvas-tui mcp` dispatches before terminal initialization and uses one `CanvasClient` with the existing config, authentication, and HTTP limits. The MCP host starts it as a local subprocess. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error.
+The standard build includes `canvas-tui mcp`. The MCP host starts it as a local subprocess, and the command dispatches before terminal initialization. It uses one `CanvasClient` with the same config, authentication, and HTTP limits as the TUI. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error. The TUI starts the interactive app when launched without the `mcp` subcommand.
 
 The tool layer reads coursework and resolves the Canvas identity for grades and feedback. It returns bounded projections of Canvas data and keeps validated pagination cursors in the process. Grade totals require a matching student enrollment, and assignment scores and rubric feedback follow Canvas visibility settings. See the [MCP guide](mcp.md) for setup and the tool reference.
+
+Use `--no-default-features` for a TUI-only build that omits the SDK. In a Windows smoke test from Dashboard to Courses, peak working set was 18.61 MiB with MCP compiled in and 11.78 MiB in the TUI-only build. The full §9 workload remains pending.
 
 ## 1. Cargo manifest
 

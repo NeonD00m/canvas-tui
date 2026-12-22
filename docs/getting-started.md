@@ -108,4 +108,4 @@ If you want to try the app with fictional data first, see the **Try It Without P
 
 ## Connect an MCP Host
 
-Codex can start `canvas-tui mcp` with the Canvas setup you already use for the terminal app. Follow the [MCP guide](mcp.md) to build with the optional `mcp` feature, register the command, and try course, grade, and feedback lookups.
+Register `canvas-tui mcp` in Codex to use the Canvas setup you already use for the terminal app. The standard installation includes the server. See the [MCP guide](mcp.md) for registration and examples of course, grade, and feedback lookups.
