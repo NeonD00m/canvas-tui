@@ -13,6 +13,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+The default test suite includes the MCP stdio integration test. When changing CLI dispatch or Cargo features, also check the TUI-only build with `--no-default-features`. [MCP development checks](docs/mcp.md#development-checks)
+
 Try changes interactively against the fictional demo server:
 
 ```bash

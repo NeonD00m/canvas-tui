@@ -3,6 +3,8 @@ mod cli;
 mod config;
 mod grade_calc;
 mod limits;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod models;
 mod state;
 mod terminal;
@@ -37,7 +39,7 @@ struct TransferJob {
 }
 
 fn main() -> anyhow::Result<()> {
-    let launch = match parse_args(std::env::args_os().skip(1))? {
+    let command = match parse_args(std::env::args_os().skip(1))? {
         CliCommand::Version => {
             println!("{}", version_string());
             return Ok(());
@@ -46,7 +48,7 @@ fn main() -> anyhow::Result<()> {
             print!("{}", help_text());
             return Ok(());
         }
-        CliCommand::Run(opts) => opts,
+        command => command,
     };
 
     let runtime = Builder::new_current_thread()
@@ -55,7 +57,18 @@ fn main() -> anyhow::Result<()> {
         .thread_stack_size(limits::BLOCKING_THREAD_STACK_BYTES)
         .build()?;
 
-    runtime.block_on(run(launch))
+    runtime.block_on(async {
+        match command {
+            #[cfg(feature = "mcp")]
+            CliCommand::Mcp { config } => mcp::run(config.as_deref()).await,
+            #[cfg(not(feature = "mcp"))]
+            CliCommand::Mcp { .. } => anyhow::bail!(
+                "MCP support is disabled in this build. Rebuild canvas-tui with --features mcp."
+            ),
+            CliCommand::Run(launch) => run(launch).await,
+            CliCommand::Version | CliCommand::Help => unreachable!(),
+        }
+    })
 }
 
 async fn run(launch: LaunchOptions) -> anyhow::Result<()> {

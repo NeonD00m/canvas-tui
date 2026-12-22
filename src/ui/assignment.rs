@@ -770,6 +770,8 @@ mod tests {
             assignment_group_id: Some(Id(1)),
             name: "Project Checkpoint".into(),
             description_html: None,
+            #[cfg(feature = "mcp")]
+            description_truncated: false,
             due_at: None,
             lock_at: None,
             unlock_at: None,

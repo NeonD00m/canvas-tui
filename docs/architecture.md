@@ -16,6 +16,14 @@ Canvas TUI (originally drafted as Camino TUI) is a read-only Rust client for Can
 
 I reviewed the signed-in Dashboard, Courses, two course landing pages, Modules, Wiki, People, Grades, Files, two assignments, and a submission detail in Chrome. Chrome DevTools opened a blank profile, so I inspected the examples through the desktop Chrome connection. The examples informed the view structure, including availability dates, submission details, rubric tables, and the grades-only toggle. The API contracts below use Instructure’s public documentation and source. Camino’s support for manually supplied session cookies still needs a live check. The dependency versions and features were checked against published manifests, and the build check stopped at registry DNS resolution.
 
+## Read-only MCP server
+
+The standard build includes `canvas-tui mcp`. The MCP host starts it as a local subprocess, and the command dispatches before terminal initialization. It uses one `CanvasClient` with the same config, authentication, and HTTP limits as the TUI. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error. The TUI starts the interactive app when launched without the `mcp` subcommand.
+
+The tool layer reads coursework and resolves the Canvas identity for grades and feedback. It returns bounded projections of Canvas data and keeps validated pagination cursors in the process. Grade totals require a matching student enrollment, and assignment scores and rubric feedback follow Canvas visibility settings. See the [MCP guide](mcp.md) for setup and the tool reference.
+
+Use `--no-default-features` for a TUI-only build that omits the SDK. In a Windows smoke test from Dashboard to Courses, peak working set was 18.61 MiB with MCP compiled in and 11.78 MiB in the TUI-only build. The full §9 workload remains pending.
+
 ## 1. Cargo manifest
 
 Use this `Cargo.toml` at the workspace root. The Rust application has its own package at the root. Use Rust `1.97.1` for the initial lockfile and release verification. Commit `Cargo.lock` with commit 1 and use `--locked` after that.

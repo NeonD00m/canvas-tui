@@ -9,7 +9,7 @@ use crate::api::client::{
     deserialize_opt_string_bounded, sanitize_bounded,
 };
 use crate::limits;
-use crate::models::common::{ApiResult, Id};
+use crate::models::common::{ApiError, ApiErrorKind, ApiResult, Id, Page};
 use crate::models::grades::{
     AggregatePolicy, DropRules, GradeGroup, GradeRow, GradebookData, Weighting,
 };
@@ -19,7 +19,140 @@ use crate::state::navigation::PageAt;
 const MAX_GROUP_PAGES: usize = 64;
 const MAX_ASSIGNMENT_PAGES: usize = 256;
 
+#[derive(Debug, Default)]
+pub struct McpPostedGrade {
+    pub score: Option<f64>,
+    pub grade: Option<Box<str>>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub attempt: Option<u32>,
+    pub grade_matches_current_submission: Option<bool>,
+}
+
+impl McpPostedGrade {
+    pub(super) fn for_student(
+        mut self,
+        subject: Option<Id>,
+        self_id: Id,
+        quantitative_data_restricted: bool,
+    ) -> ApiResult<Self> {
+        if subject.is_some_and(|subject| subject != self_id) {
+            return Err(ApiError::new(
+                ApiErrorKind::InvalidResponse,
+                "Canvas returned a submission for a different user",
+            ));
+        }
+        if self.posted_at.is_none() || quantitative_data_restricted {
+            self.score = None;
+            self.grade = None;
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug)]
+pub struct McpAssignmentGrade {
+    pub assignment: Id,
+    pub title: Box<str>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub possible: Option<f64>,
+    pub grade: McpPostedGrade,
+}
+
+#[derive(Debug)]
+pub struct McpCourseGrades {
+    pub current_percent: Option<f64>,
+    pub final_percent: Option<f64>,
+    pub totals_hidden: bool,
+    pub quantitative_data_restricted: bool,
+    pub assignments: Page<McpAssignmentGrade>,
+}
+
+pub(super) struct StudentGradeVisibility {
+    current_percent: Option<f64>,
+    final_percent: Option<f64>,
+    totals_hidden: bool,
+    pub(super) quantitative_data_restricted: bool,
+}
+
+const GRADE_ASSIGNMENT_QUERY: [(&str, &str); 2] = [
+    ("override_assignment_dates", "true"),
+    ("include[]", "submission"),
+];
+
 impl CanvasClient {
+    /// Read Canvas-reported course totals and one page of scores for the authenticated student.
+    pub async fn mcp_course_grades(
+        &self,
+        course: Id,
+        self_id: Id,
+        at: &PageAt,
+    ) -> ApiResult<McpCourseGrades> {
+        let visibility = self.student_grade_visibility(course, self_id).await?;
+        let path = format!("/api/v1/courses/{course}/assignments");
+        let url = build_page_url(&path, &GRADE_ASSIGNMENT_QUERY, at)?;
+        let (assignments, links): (Vec<McpGradeAssignmentDto>, _) =
+            self.get_json_collection(&url, &path).await?;
+        if assignments.len() > limits::MAX_ROWS_PER_PAGE {
+            return Err(ApiError::new(
+                ApiErrorKind::Limit,
+                "assignment grades page exceeded row limit",
+            ));
+        }
+
+        let rows = assignments
+            .into_iter()
+            .map(|assignment| assignment.into_mcp_grade(self_id, &visibility))
+            .collect::<ApiResult<Vec<_>>>()?;
+        Ok(McpCourseGrades {
+            current_percent: visibility.current_percent,
+            final_percent: visibility.final_percent,
+            totals_hidden: visibility.totals_hidden,
+            quantitative_data_restricted: visibility.quantitative_data_restricted,
+            assignments: Page {
+                rows,
+                prev: links.prev,
+                next: links.next,
+            },
+        })
+    }
+
+    pub(super) async fn student_grade_visibility(
+        &self,
+        course: Id,
+        self_id: Id,
+    ) -> ApiResult<StudentGradeVisibility> {
+        let path = format!("/api/v1/courses/{course}");
+        let url =
+            format!("{path}?include%5B%5D=total_scores&include%5B%5D=restrict_quantitative_data");
+        let course: GradeCourseDto = self.get_json_detail(&url, &path).await?;
+        let enrollment = course
+            .enrollments
+            .iter()
+            .flatten()
+            .find(|enrollment| enrollment.is_own_student_enrollment(self_id))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ApiErrorKind::Permission,
+                    "Canvas did not return a student enrollment for the signed-in user in this course",
+                )
+            })?;
+        let totals_hidden = course.hide_final_grades || course.restrict_quantitative_data;
+        let (current_percent, final_percent) = if totals_hidden {
+            (None, None)
+        } else {
+            (
+                enrollment.computed_current_score,
+                enrollment.computed_final_score,
+            )
+        };
+        Ok(StudentGradeVisibility {
+            current_percent,
+            final_percent,
+            totals_hidden,
+            quantitative_data_restricted: course.restrict_quantitative_data,
+        })
+    }
+
     /// Assemble a normalized, bounded gradebook for `course` and the current user `self_id`.
     ///
     /// Fetches course weighting/visibility/totals, pages `assignment_groups`, and pages
@@ -192,10 +325,6 @@ impl CanvasClient {
         course: Id,
     ) -> ApiResult<(Vec<ParsedGradeAssignment>, bool)> {
         let base_path = format!("/api/v1/courses/{course}/assignments");
-        let fixed_query = [
-            ("override_assignment_dates", "true"),
-            ("include[]", "submission"),
-        ];
         let mut at = PageAt::first();
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut items: Vec<ParsedGradeAssignment> = Vec::new();
@@ -203,7 +332,7 @@ impl CanvasClient {
         let mut incomplete = false;
 
         for page_num in 0..MAX_ASSIGNMENT_PAGES {
-            let url = build_page_url(&base_path, &fixed_query, &at)?;
+            let url = build_page_url(&base_path, &GRADE_ASSIGNMENT_QUERY, &at)?;
             let (dtos, links): (Vec<GradeAssignmentDto>, _) =
                 match self.get_json_collection(&url, &base_path).await {
                     Ok(ok) => ok,
@@ -312,16 +441,25 @@ struct GradeEnrollmentDto {
 
 impl GradeEnrollmentDto {
     fn is_student(&self) -> bool {
-        let is_student_label = |s: &str| {
-            let trimmed = s.trim();
-            trimmed.eq_ignore_ascii_case("student")
-                || trimmed.eq_ignore_ascii_case("studentenrollment")
-        };
         self.enrollment_type
             .as_deref()
             .is_some_and(is_student_label)
             || self.role.as_deref().is_some_and(is_student_label)
     }
+
+    fn is_own_student_enrollment(&self, self_id: Id) -> bool {
+        self.user_id == Some(self_id)
+            && self
+                .enrollment_type
+                .as_deref()
+                .or(self.role.as_deref())
+                .is_some_and(is_student_label)
+    }
+}
+
+fn is_student_label(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("student") || value.eq_ignore_ascii_case("studentenrollment")
 }
 
 fn extract_student_totals(
@@ -449,6 +587,49 @@ struct GradeAssignmentDto {
     submission: Option<GradeSubmissionDto>,
 }
 
+#[derive(Deserialize)]
+struct McpGradeAssignmentDto {
+    #[serde(deserialize_with = "deserialize_id")]
+    id: Id,
+    #[serde(default, deserialize_with = "deserialize_opt_string_bounded")]
+    name: Option<Box<str>>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    due_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    points_possible: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_default_false")]
+    restrict_quantitative_data: bool,
+    #[serde(default)]
+    submission: Option<McpGradeSubmissionDto>,
+}
+
+impl McpGradeAssignmentDto {
+    fn into_mcp_grade(
+        self,
+        self_id: Id,
+        visibility: &StudentGradeVisibility,
+    ) -> ApiResult<McpAssignmentGrade> {
+        let restricted = visibility.quantitative_data_restricted || self.restrict_quantitative_data;
+        let grade = match self.submission {
+            Some(submission) => submission.into_mcp_grade(self_id, restricted)?,
+            None => McpPostedGrade::default(),
+        };
+        Ok(McpAssignmentGrade {
+            assignment: self.id,
+            title: self
+                .name
+                .unwrap_or_else(|| Box::from("Untitled Assignment")),
+            due_at: self.due_at,
+            possible: if restricted {
+                None
+            } else {
+                self.points_possible
+            },
+            grade,
+        })
+    }
+}
+
 impl GradeAssignmentDto {
     fn into_parsed(self) -> ParsedGradeAssignment {
         let (submitted_at, score, excused, pending_review, status) = match self.submission {
@@ -519,6 +700,35 @@ struct GradeSubmissionDto {
     missing: bool,
     #[serde(default, deserialize_with = "deserialize_opt_bool_default_false")]
     late: bool,
+}
+
+#[derive(Deserialize)]
+struct McpGradeSubmissionDto {
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
+    user_id: Option<Id>,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    score: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_bounded")]
+    grade: Option<Box<str>>,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    posted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    grade_matches_current_submission: Option<bool>,
+}
+
+impl McpGradeSubmissionDto {
+    fn into_mcp_grade(self, self_id: Id, restricted: bool) -> ApiResult<McpPostedGrade> {
+        McpPostedGrade {
+            score: self.score,
+            grade: self.grade,
+            posted_at: self.posted_at,
+            attempt: self.attempt,
+            grade_matches_current_submission: self.grade_matches_current_submission,
+        }
+        .for_student(self.user_id, self_id, restricted)
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +997,65 @@ mod tests {
         assert_eq!(wgp.aggregate, AggregatePolicy::WeightedGradingPeriods);
         assert_eq!(wgp.canvas_current_pct, Some(82.5));
         assert_eq!(wgp.canvas_final_pct, Some(80.0));
+    }
+
+    #[tokio::test]
+    async fn mcp_grades_withhold_quantitative_course_and_assignment_data() {
+        let rows = r#"[{
+            "id": 101, "points_possible": 10, "restrict_quantitative_data": false,
+            "submission": {"user_id": 99, "score": 0, "grade": "0", "posted_at": "2026-12-20T18:00:00Z"}
+        }, {
+            "id": 102, "points_possible": 10, "restrict_quantitative_data": true,
+            "submission": {"user_id": 99, "score": 10, "grade": "10", "posted_at": "2026-12-20T18:00:00Z"}
+        }]"#;
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                r#"{
+                "restrict_quantitative_data": true,
+                "enrollments": [{"user_id": 99, "type": "student", "computed_current_score": 50}]
+            }"#,
+            ),
+            MockResponse::json(rows),
+            MockResponse::json(
+                r#"{
+                "enrollments": [{"user_id": 99, "type": "student", "computed_current_score": 50}]
+            }"#,
+            ),
+            MockResponse::json(rows),
+        ])
+        .await;
+        let client = server.client();
+        let page = PageAt::first();
+        let course_restricted = client
+            .mcp_course_grades(Id(7), Id(99), &page)
+            .await
+            .unwrap();
+        assert!(course_restricted.quantitative_data_restricted);
+        assert_eq!(course_restricted.current_percent, None);
+        assert_eq!(course_restricted.assignments.rows[0].possible, None);
+        assert_eq!(course_restricted.assignments.rows[0].grade.score, None);
+
+        let course_visible = client
+            .mcp_course_grades(Id(7), Id(99), &page)
+            .await
+            .unwrap();
+        assert!(!course_visible.quantitative_data_restricted);
+        assert_eq!(course_visible.current_percent, Some(50.0));
+        assert_eq!(course_visible.assignments.rows[0].grade.score, Some(0.0));
+        assert_eq!(course_visible.assignments.rows[1].possible, None);
+        assert_eq!(course_visible.assignments.rows[1].grade.grade, None);
+    }
+
+    #[test]
+    fn mcp_grades_reject_mismatched_identity_and_explicit_staff_enrollment() {
+        let enrollment: GradeEnrollmentDto =
+            serde_json::from_str(r#"{"user_id":99,"type":"teacher","role":"Student"}"#).unwrap();
+        assert!(!enrollment.is_own_student_enrollment(Id(99)));
+
+        let error = McpPostedGrade::default()
+            .for_student(Some(Id(100)), Id(99), false)
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::InvalidResponse);
     }
 
     #[tokio::test]
