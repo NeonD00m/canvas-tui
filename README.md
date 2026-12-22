@@ -16,6 +16,7 @@ A fast, minimal-RAM, read-only terminal UI client for **Canvas LMS**, built in R
 - **Interactive document links & smooth scrolling**: Cycle links with `n`/`Shift+N`, open Canvas file links natively (even when the Files tab returns `403`!), navigate Canvas assignments/pages/announcements in-app, open external URLs in your default browser, and press `Shift+O` to open the current tab in your browser.
 - **Assignments & Rubrics**: Separate due/close dates, attempt history ordering, older-attempt grade warnings, and rubric criterion-to-assessment joins respecting `hide_points` / `hide_score_total`.
 - **What-If Grade Calculator**: `Graded only` vs `All eligible`, weighted/points modes, Canvas drop rules (`drop_lowest`, `drop_highest`, `never_drop`), extra credit, and instant per-group live preview.
+- **Read-only MCP** for coursework, posted grades, and visible feedback in Codex or another local stdio host. [MCP setup](docs/mcp.md)
 - **Streamed File Downloads & Reuse**: Dual independent pagers, 64 KiB streaming to temp files, Windows-safe filenames, permanent cross-origin credential stripping, and automatic reuse of matching already-downloaded files on `Enter`.
 - **Route-only Session Recovery (`--recover`)**: Saves open tab routes (never tokens, grades, or cached bodies) on navigation changes and clean exit so you can recover tabs after a restart or battery loss.
 - **Opt-in Mouse Support**: Set `mouse = true` in `config.toml` for scroll wheel and clicking links directly (disabled by default so terminal click-drag copy stays intact).
@@ -102,6 +103,7 @@ See [Keybindings](docs/keybindings.md) for the complete reference.
 
 - [Getting Started](docs/getting-started.md) — install, find your `base_url`, create a PAT, cookie fallback
 - [Configuration & CLI](docs/configuration.md) — `config.toml`, env vars, CLI flags/subcommands, session recovery
+- [MCP](docs/mcp.md) — connect a local host, browse tools, and try them with fictional data
 - [Keybindings](docs/keybindings.md) — complete keyboard & mouse reference
 - [Troubleshooting](docs/troubleshooting.md) — `403`, `401`, downloads, mouse copy/paste, Windows updates
 - [Architecture](docs/architecture.md) — module layout, limits, API contracts, and grade math

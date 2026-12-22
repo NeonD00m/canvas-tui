@@ -105,3 +105,7 @@ canvas-tui
 - Press `q` or `Ctrl+C` to quit cleanly.
 
 If you want to try the app with fictional data first, see the **Try It Without Personal Data** section in [README.md](../README.md).
+
+## Connect an MCP Host
+
+Codex can start `canvas-tui mcp` with the Canvas setup you already use for the terminal app. Follow the [MCP guide](mcp.md) to register the command and try course, grade, and feedback lookups.

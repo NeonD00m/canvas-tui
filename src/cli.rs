@@ -10,6 +10,7 @@ use crate::state::navigation::{CourseScope, Route};
 pub enum CliCommand {
     Version,
     Help,
+    Mcp { config: Option<PathBuf> },
     Run(LaunchOptions),
 }
 
@@ -68,6 +69,16 @@ where
                 i += 1;
             }
         }
+    }
+
+    if positionals.first().is_some_and(|cmd| cmd == "mcp") {
+        if opts.recover {
+            bail!("--recover cannot be combined with mcp");
+        }
+        ensure_len(&positionals, 1, "usage: canvas-tui mcp [--config <PATH>]")?;
+        return Ok(CliCommand::Mcp {
+            config: opts.config,
+        });
     }
 
     if !positionals.is_empty() {
@@ -194,6 +205,7 @@ SUBCOMMANDS:
   grades <course_id>                  Open on Course Grades / What-If calculator
   files <course_id>                   Open on Course Files
   assignment <course_id> <asgn_id>    Open on an Assignment
+  mcp                                 Serve read-only tools over standard input/output
 
 CONFIG:
   ~/.config/canvas-tui/config.toml (or CANVAS_CONFIG / CANVAS_BASE_URL / CANVAS_TOKEN)
@@ -308,5 +320,26 @@ mod tests {
         assert!(parse_args(args(&["courses", "invalid"])).is_err());
         assert!(parse_args(args(&["course", "abc"])).is_err());
         assert!(parse_args(args(&["assignment", "101"])).is_err());
+    }
+
+    #[test]
+    fn mcp_parses_config_without_a_terminal_route() {
+        assert_eq!(
+            parse_args(args(&["mcp"])).unwrap(),
+            CliCommand::Mcp { config: None }
+        );
+        for input in [
+            ["mcp", "--config", "my.toml"],
+            ["--config", "my.toml", "mcp"],
+        ] {
+            assert_eq!(
+                parse_args(args(&input)).unwrap(),
+                CliCommand::Mcp {
+                    config: Some(PathBuf::from("my.toml")),
+                }
+            );
+        }
+        assert!(parse_args(args(&["mcp", "--recover"])).is_err());
+        assert!(parse_args(args(&["mcp", "dashboard"])).is_err());
     }
 }

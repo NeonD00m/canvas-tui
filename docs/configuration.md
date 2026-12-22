@@ -78,6 +78,10 @@ canvas-tui [OPTIONS] [SUBCOMMAND]
 
 `--recover` cannot be combined with a route subcommand.
 
+### MCP Server
+
+`canvas-tui mcp [--config <PATH>]` starts the local stdio server used by MCP hosts. It uses the Canvas config and credential precedence above. Terminal settings such as `mouse`, `download_dir`, and `persist_session` apply to the interactive app. See [MCP setup](mcp.md) for client configuration and the tool reference.
+
 ## How Session Recovery Works
 
 - When `persist_session = true` (default), `canvas-tui` stores **only open tab routes** (route kind, course/item IDs, course scope, dashboard lane, home override, expanded module ID, active tab index) in `~/.config/canvas-tui/session.json`.
