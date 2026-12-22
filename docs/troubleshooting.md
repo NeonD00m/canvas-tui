@@ -39,3 +39,13 @@ Close any running `canvas-tui.exe` window before running `cargo install --path .
 
 ## Rate limiting (`HTTP 429` or `HTTP 403` with exhausted quota)
 `canvas-tui` retries automatically up to 2 times (honoring `Retry-After` up to 30 s) and releases the API permit while waiting. If the server requests a wait longer than 30 s, wait briefly and press `r` to reload.
+
+## MCP server fails to start or tools are missing
+
+- Check `codex mcp list` for the registration and `/mcp` in a new session for the connected tools. If the host reports that it cannot find the command, set `command` to the absolute executable path.
+- Read the host's server diagnostics. A missing origin or credential usually means the host did not receive the environment you set in your shell. Use the `env_vars` setting or pass an absolute Canvas config path in `args`.
+- If the process waits when launched by hand, test through the host. The `mcp` command expects requests through standard input. See [MCP setup](mcp.md#register-with-codex).
+
+## Grades or feedback are missing in MCP
+
+Check that the same student account can see the item in Canvas. Canvas can release feedback before posting a score and can hide course totals or rubric points. Follow the link from the feedback result to Canvas for attachments and document annotations. A permission error indicates the signed-in account cannot access that resource.

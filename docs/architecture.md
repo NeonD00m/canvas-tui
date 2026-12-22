@@ -16,6 +16,12 @@ Canvas TUI (originally drafted as Camino TUI) is a read-only Rust client for Can
 
 I reviewed the signed-in Dashboard, Courses, two course landing pages, Modules, Wiki, People, Grades, Files, two assignments, and a submission detail in Chrome. Chrome DevTools opened a blank profile, so I inspected the examples through the desktop Chrome connection. The examples informed the view structure, including availability dates, submission details, rubric tables, and the grades-only toggle. The API contracts below use Instructure’s public documentation and source. Camino’s support for manually supplied session cookies still needs a live check. The dependency versions and features were checked against published manifests, and the build check stopped at registry DNS resolution.
 
+## Read-only MCP server
+
+`canvas-tui mcp` dispatches before terminal initialization and uses one `CanvasClient` with the existing config, authentication, and HTTP limits. The MCP host starts it as a local subprocess. The Rust MCP SDK (`rmcp`) handles messages over standard input and output, with diagnostics on standard error.
+
+The tool layer reads coursework and resolves the Canvas identity for grades and feedback. It returns bounded projections of Canvas data and keeps validated pagination cursors in the process. Grade totals require a matching student enrollment, and assignment scores and rubric feedback follow Canvas visibility settings. See the [MCP guide](mcp.md) for setup and the tool reference.
+
 ## 1. Cargo manifest
 
 Use this `Cargo.toml` at the workspace root. The Rust application has its own package at the root. Use Rust `1.97.1` for the initial lockfile and release verification. Commit `Cargo.lock` with commit 1 and use `--locked` after that.

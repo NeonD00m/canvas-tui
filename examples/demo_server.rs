@@ -66,7 +66,7 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn route(path: &str) -> (&'static str, &'static str, Vec<u8>) {
+pub(crate) fn route(path: &str) -> (&'static str, &'static str, Vec<u8>) {
     let json = |s: &str| {
         (
             "200 OK",
@@ -143,10 +143,10 @@ fn route(path: &str) -> (&'static str, &'static str, Vec<u8>) {
         ),
         "/api/v1/courses/101/assignments" => json(
             r#"[
-              {"id":901,"assignment_group_id":10,"position":1,"name":"Lab 3: Process Scheduler","due_at":"2026-12-23T07:59:00Z","lock_at":"2026-12-25T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"attempt":null,"workflow_state":"unsubmitted","score":null,"excused":null,"late":false,"missing":false}},
-              {"id":903,"assignment_group_id":10,"position":2,"name":"Lab 1: Memory Allocator","due_at":"2026-11-10T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"attempt":1,"workflow_state":"graded","score":95,"grade":"95","excused":false,"late":false,"missing":false}},
-              {"id":904,"assignment_group_id":10,"position":3,"name":"Lab 2: Thread Pool","due_at":"2026-11-24T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"attempt":1,"workflow_state":"graded","score":72,"grade":"72","excused":false,"late":false,"missing":false}},
-              {"id":905,"assignment_group_id":11,"position":1,"name":"Midterm Exam","due_at":"2026-11-17T20:00:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["on_paper"],"submission":{"attempt":1,"workflow_state":"graded","score":88,"grade":"88","excused":false,"late":false,"missing":false}}
+              {"id":901,"assignment_group_id":10,"position":1,"name":"Lab 3: Process Scheduler","due_at":"2026-12-23T07:59:00Z","lock_at":"2026-12-25T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"user_id":1,"attempt":null,"workflow_state":"unsubmitted","score":null,"excused":null,"late":false,"missing":false}},
+              {"id":903,"assignment_group_id":10,"position":2,"name":"Lab 1: Memory Allocator","due_at":"2026-11-10T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"user_id":1,"attempt":1,"workflow_state":"graded","score":95,"grade":"95","posted_at":"2026-11-13T17:00:00Z","excused":false,"late":false,"missing":false}},
+              {"id":904,"assignment_group_id":10,"position":3,"name":"Lab 2: Thread Pool","due_at":"2026-11-24T07:59:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["online_upload"],"submission":{"user_id":1,"attempt":1,"workflow_state":"graded","score":72,"grade":"72","posted_at":"2026-11-27T17:00:00Z","excused":false,"late":false,"missing":false}},
+              {"id":905,"assignment_group_id":11,"position":1,"name":"Midterm Exam","due_at":"2026-11-17T20:00:00Z","points_possible":100,"published":true,"grading_type":"points","omit_from_final_grade":false,"submission_types":["on_paper"],"submission":{"user_id":1,"attempt":1,"workflow_state":"graded","score":88,"grade":"88","posted_at":"2026-11-20T17:00:00Z","excused":false,"late":false,"missing":false}}
             ]"#,
         ),
         "/api/v1/courses/101/assignments/901" => json(
@@ -163,7 +163,24 @@ fn route(path: &str) -> (&'static str, &'static str, Vec<u8>) {
             }"#,
         ),
         "/api/v1/courses/101/assignments/901/submissions/1" => json(
-            r#"{"attempt":1,"workflow_state":"submitted","submitted_at":"2026-12-20T04:00:00Z","graded_at":null,"score":null,"grade":null,"late":false,"missing":false,"excused":false,"grade_matches_current_submission":true,"submission_history":[],"rubric_assessment":{"c1":{"rating_id":"r1","points":70,"comments":"Solid queue design."}}}"#,
+            r#"{"user_id":1,"attempt":1,"workflow_state":"submitted","submitted_at":"2026-12-20T04:00:00Z","graded_at":null,"score":null,"grade":null,"posted_at":null,"late":false,"missing":false,"excused":false,"grade_matches_current_submission":true,"submission_history":[],"submission_comments":[{"comment":"Please include the test log when you revise.","created_at":"2026-12-20T18:00:00Z","attempt":1}],"rubric_assessment":{"c1":{"rating_id":"r1","points":70,"comments":"Solid queue design."}}}"#,
+        ),
+        "/api/v1/courses/101/assignments/903" => json(
+            r#"{
+              "id":903,"assignment_group_id":10,"name":"Lab 1: Memory Allocator",
+              "description":"<p>Implement an allocator for fixed-size blocks.</p>",
+              "due_at":"2026-11-10T07:59:00Z","points_possible":100,"locked_for_user":false,
+              "rubric_settings":{"id":6,"title":"Allocator Rubric","hide_points":true,"hide_score_total":true},
+              "rubric":[{"id":"c3","description":"Safety checks","points":75,"ratings":[{"id":"r5","description":"Thorough","points":75}]}]
+            }"#,
+        ),
+        "/api/v1/courses/101/assignments/903/submissions/1" => json(
+            r#"{
+              "user_id":1,"attempt":1,"workflow_state":"graded","submitted_at":"2026-11-10T04:00:00Z",
+              "score":95,"grade":"95","posted_at":"2026-11-13T17:00:00Z","grade_matches_current_submission":true,
+              "submission_comments":[{"comment":"Good explanation of block reuse.","created_at":"2026-11-13T17:00:00Z","attempt":1}],
+              "rubric_assessment":{"c3":{"rating_id":"r5","points":75,"comments":"Add a double-free test."}}
+            }"#,
         ),
         "/api/v1/courses/101/folders/root" => json(
             r#"{"id":300,"name":"course files","parent_folder_id":null,"folders_count":1,"files_count":1,"locked_for_user":false}"#,

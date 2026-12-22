@@ -19,8 +19,8 @@ impl CanvasClient {
     /// Fetch a page of planner items inside `range`, dropping non-course rows and
     /// deduplicating within the page by `(course, target kind, target id)`.
     pub async fn planner(&self, range: TimelineRange, at: &PageAt) -> ApiResult<Page<TimelineRow>> {
-        let start = range.start.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let end = range.end.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let start = range.start.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        let end = range.end.to_rfc3339_opts(SecondsFormat::AutoSi, true);
         let request_url = build_page_url(
             PLANNER_PATH,
             &[("start_date", &start), ("end_date", &end)],
@@ -85,6 +85,7 @@ impl CanvasClient {
                 target,
                 title: sanitize_bounded(raw_title, limits::MAX_TITLE_BYTES),
                 due_at,
+                date_is_fallback: plannable.due_at.is_none() && due_at.is_some(),
                 status: sanitize_bounded(status, limits::MAX_TITLE_BYTES),
             });
         }
@@ -172,6 +173,7 @@ impl CanvasClient {
                 target,
                 title,
                 due_at,
+                date_is_fallback: false,
                 status,
             });
         }
