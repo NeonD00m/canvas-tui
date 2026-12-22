@@ -21,6 +21,21 @@ cargo run --example demo_server
 CANVAS_BASE_URL=http://127.0.0.1:7878 CANVAS_TOKEN=demo-token cargo run
 ```
 
+## Releases
+
+The **Verify release builds** workflow runs the Cargo checks on Windows, Linux, and macOS on x64 and ARM64. Its run artifacts contain the archives tested by each runner.
+
+To release a new version, update the package version in `Cargo.toml` and the matching entry in `Cargo.lock`. Merge the version change into `main`, then create and push a tag such as `v0.1.0` on the release commit:
+
+```bash
+git switch main
+git pull --ff-only
+git tag -a v0.1.0 -m "Canvas TUI v0.1.0"
+git push origin refs/tags/v0.1.0
+```
+
+The release workflow checks the tag against the manifest and builds the tagged commit. It publishes the GitHub Release after all six archives pass and their uploaded hashes match. If an upload fails, rerun the failed workflow jobs to complete the draft. Build, test, and archive checks are required for publication. The [memory benchmark](docs/architecture.md#9-memory-limits-and-benchmark) tracks the performance target separately.
+
 ## Architecture & Module Boundaries
 
 See [docs/architecture.md](docs/architecture.md) for the module ownership map, state contracts, pagination security rules, grade calculation algorithm, download guarantees, and memory limits.

@@ -4,10 +4,26 @@ This guide walks you through installing `canvas-tui`, finding your school's Canv
 
 ## 1. Install
 
-`canvas-tui` requires Rust `1.97` or newer.
+### Download a prebuilt binary
+
+Open [GitHub Releases](https://github.com/NeonD00m/canvas-tui/releases) and select the archive for your system. Use the Linux archive when running inside WSL.
+
+| System | x64 | ARM64 |
+| --- | --- | --- |
+| Windows | `x86_64-pc-windows-msvc.zip` | `aarch64-pc-windows-msvc.zip` |
+| Linux | `x86_64-unknown-linux-gnu.tar.gz` | `aarch64-unknown-linux-gnu.tar.gz` |
+| macOS | `x86_64-apple-darwin.tar.gz` (Intel) | `aarch64-apple-darwin.tar.gz` (Apple silicon) |
+
+Linux binaries are built and tested on Ubuntu 24.04 with glibc. For older systems, build from source.
+
+Compare the archive's SHA-256 hash to its entry in `SHA256SUMS`. Use `Get-FileHash <archive> -Algorithm SHA256` in PowerShell, `sha256sum <archive>` on Linux, or `shasum -a 256 <archive>` on macOS. Extract the archive and move the executable to a directory on your `PATH`, or run it from the extracted directory.
+
+### Build from source
+
+Building from source requires Rust 1.97 or newer.
 
 ```bash
-git clone https://github.com/neonf/canvas-tui.git
+git clone https://github.com/NeonD00m/canvas-tui.git
 cd canvas-tui
 cargo install --path . --locked
 ```
