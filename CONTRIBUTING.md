@@ -13,7 +13,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-For changes to MCP, also run the Cargo checks with `--features mcp`. The stdio integration test runs in the feature-enabled test suite. [MCP development checks](docs/mcp.md#development-checks)
+The default test suite includes the MCP stdio integration test. When changing CLI dispatch or Cargo features, also check the TUI-only build with `--no-default-features`. [MCP development checks](docs/mcp.md#development-checks)
 
 Try changes interactively against the fictional demo server:
 

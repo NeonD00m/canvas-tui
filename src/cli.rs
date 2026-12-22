@@ -205,7 +205,7 @@ SUBCOMMANDS:
   grades <course_id>                  Open on Course Grades / What-If calculator
   files <course_id>                   Open on Course Files
   assignment <course_id> <asgn_id>    Open on an Assignment
-  mcp                                 Serve read-only tools (requires the mcp Cargo feature)
+  mcp                                 {mcp_description}
 
 CONFIG:
   ~/.config/canvas-tui/config.toml (or CANVAS_CONFIG / CANVAS_BASE_URL / CANVAS_TOKEN)
@@ -213,6 +213,11 @@ CONFIG:
 ",
         name = env!("CARGO_PKG_NAME"),
         ver = env!("CARGO_PKG_VERSION"),
+        mcp_description = if cfg!(feature = "mcp") {
+            "Serve read-only MCP tools over standard input and output"
+        } else {
+            "Serve read-only MCP tools (disabled in this build)"
+        },
     )
 }
 

@@ -43,7 +43,7 @@ Close any running `canvas-tui.exe` window before running `cargo install --path .
 ## MCP server fails to start or tools are missing
 
 - Check `codex mcp list` for the registration and `/mcp` in a new session for the connected tools. If the host reports that it cannot find the command, set `command` to the absolute executable path.
-- Update the executable if `--help` lacks the `mcp` subcommand. If server diagnostics say MCP support is disabled, build with `--features mcp` and point `command` at the resulting executable. [Build instructions](mcp.md#build-with-mcp-support)
+- Update the executable if `--help` lacks the `mcp` subcommand. If the diagnostic says MCP support is disabled, point the host at a standard installation. [Installation instructions](mcp.md#install-canvas-tui)
 - Read the host's server diagnostics. A missing origin or credential usually means the host did not receive the environment you set in your shell. Use the `env_vars` setting or pass an absolute Canvas config path in `args`.
 - If the process waits when launched by hand, test through the host. The `mcp` command expects requests through standard input. See [MCP setup](mcp.md#register-with-codex).
 

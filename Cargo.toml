@@ -10,6 +10,7 @@ keywords = ["canvas", "lms", "tui", "ratatui", "terminal"]
 publish = false
 
 [features]
+default = ["mcp"]
 mcp = ["dep:rmcp", "dep:schemars"]
 
 [dependencies]

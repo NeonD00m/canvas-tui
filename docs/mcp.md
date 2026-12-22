@@ -4,28 +4,20 @@ Use `canvas-tui mcp` to look up Canvas courses, deadlines, assignment instructio
 
 Tool results, including private grades and feedback, go to the configured host and may enter your conversation. Use a host you trust with your Canvas data.
 
-## Build with MCP support
+## Install Canvas TUI
 
-MCP is an optional Cargo feature. Build from the repository checkout to get a separate executable for your MCP host.
-
-```sh
-cargo build --locked --release --features mcp
-```
-
-Point the host at the absolute path to `target/release/canvas-tui` (`canvas-tui.exe` on Windows) to keep using your existing TUI installation. If you build both variants in the same checkout, add `--target-dir target/mcp` to put the MCP executable under `target/mcp/release`.
-
-Use Cargo to install the MCP build under its bin directory.
+MCP is included in the standard Canvas TUI build. From the checkout, install the executable with Cargo.
 
 ```sh
-cargo install --locked --path . --features mcp
+cargo install --locked --path .
 ```
 
-The `--help` output lists `mcp` and its feature requirement. Invoking `mcp` on the default build prints `MCP support is disabled in this build. Rebuild canvas-tui with --features mcp.`
+If you build with `cargo build --locked --release`, point your host at `target/release/canvas-tui` (`canvas-tui.exe` on Windows). A smaller TUI-only build is available with `--no-default-features`.
 
 ## Register with Codex
 
 1. [Configure your Canvas account](getting-started.md#2-find-your-canvas-base_url). The MCP server uses the same Canvas origin and credential settings as the terminal app.
-2. Register the MCP-enabled executable by its absolute path, or use the following if the MCP build is the `canvas-tui` on your shell's `PATH`.
+2. Register the same executable you use for the terminal app. If `canvas-tui` is on your shell's `PATH`, run the following.
 
    ```sh
    codex mcp add canvas -- canvas-tui mcp
@@ -70,7 +62,7 @@ Feedback can include comment text and rubric criteria, ratings, points, and comm
 From the repository checkout, build the executable and start the demo Canvas server.
 
 ```sh
-cargo build --locked --features mcp
+cargo build --locked
 cargo run --locked --example demo_server
 ```
 
@@ -94,11 +86,9 @@ Open a new Codex session, check `/mcp`, and ask the `canvas_demo` server to list
 
 ## Development checks
 
-Run both test configurations to check the standard app and the MCP server. [Standard development checks](../CONTRIBUTING.md#development-checks)
+The default test suite includes the MCP subprocess test. Use the second command to check the TUI-only build. [Standard development checks](../CONTRIBUTING.md#development-checks)
 
 ```sh
 cargo test --locked
-cargo check --locked --all-targets --features mcp
-cargo clippy --locked --all-targets --features mcp -- -D warnings
-cargo test --locked --features mcp
+cargo test --locked --no-default-features
 ```
